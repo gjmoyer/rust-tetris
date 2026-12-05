@@ -293,22 +293,29 @@ fn gen_move() -> Vec<i16> {
     let rate = SFX_RATE;
     let n = (0.05 * rate as f32) as usize;
     let mut buf = vec![0.0; n];
-    // soft click: tiny noise + low thud. The 8 ms release ramp guarantees the
-    // buffer ends at silence — this sound fires on every DAS repeat, so any
-    // residual level would click.
+    // soft click: tiny noise + low thud. The 8 ms release ramp is applied
+    // after normalize (below) so the buffer ends at true silence — this sound
+    // fires on every DAS repeat, so any residual level would click.
     let rel = (0.008 * rate as f32) as usize;
     let mut noise = Noise::new(11);
     for i in 0..n {
         let t = i as f32 / rate as f32;
-        let env = (-60.0 * t).exp() * release_ramp(i, n, rel);
         // 1.5 ms attack on the noise so the DAS blip's onset isn't an abrupt
         // step (the 200 Hz thud starts at sin(0)=0, so only the noise needs
         // this). This sound fires on every ARR repeat, so a soft onset matters.
         let atk = (t / 0.0015).min(1.0);
-        buf[i] += noise.next() * env * atk * 0.25;
+        buf[i] += noise.next() * (-60.0 * t).exp() * atk * 0.25;
         buf[i] += (200.0 * t * 2.0 * std::f32::consts::PI).sin() * (-40.0 * t).exp() * 0.4;
     }
     normalize(&mut buf, 0.5);
+    // Release ramp AFTER normalize: the decaying thud doesn't complete integer
+    // periods, so remove_dc leaves a small DC residual that would otherwise
+    // park the tail at -mean instead of ramping to silence. Scaling the
+    // normalized buffer by the ramp drives that residual (and the signal) to
+    // true zero at the last sample.
+    for i in 0..n {
+        buf[i] *= release_ramp(i, n, rel);
+    }
     to_i16(&buf)
 }
 
@@ -340,14 +347,19 @@ fn gen_lock() -> Vec<i16> {
     let mut noise = Noise::new(22);
     for i in 0..n {
         let t = i as f32 / rate as f32;
-        let rr = release_ramp(i, n, rel);
         // 1.5 ms attack on the noise so its onset isn't an abrupt transient
         // (the sine thud starts at sin(0)=0, so only the noise needs this).
         let atk = (t / 0.0015).min(1.0);
-        buf[i] += noise.next() * (-40.0 * t).exp() * rr * atk * 0.3;
-        buf[i] += (130.0 * t * 2.0 * std::f32::consts::PI).sin() * (-25.0 * t).exp() * rr * 0.6;
+        buf[i] += noise.next() * (-40.0 * t).exp() * atk * 0.3;
+        buf[i] += (130.0 * t * 2.0 * std::f32::consts::PI).sin() * (-25.0 * t).exp() * 0.6;
     }
     normalize(&mut buf, 0.6);
+    // Release ramp AFTER normalize so the DC residual left by remove_dc (the
+    // thud doesn't complete integer periods) also ramps to true silence —
+    // see the note in gen_move.
+    for i in 0..n {
+        buf[i] *= release_ramp(i, n, rel);
+    }
     to_i16(&buf)
 }
 
@@ -363,16 +375,20 @@ fn gen_harddrop() -> Vec<i16> {
     let mut phase = 0.0f32;
     for i in 0..n {
         let t = i as f32 / rate as f32;
-        let rr = release_ramp(i, n, rel);
         // 1.5 ms attack on the impact noise (see gen_lock).
         let atk = (t / 0.0015).min(1.0);
         // heavy thud + impact noise
-        buf[i] += noise.next() * (-25.0 * t).exp() * rr * atk * 0.5;
+        buf[i] += noise.next() * (-25.0 * t).exp() * atk * 0.5;
         let f = 60.0 + 60.0 * (-20.0 * t).exp();
         phase += f / rate as f32;
-        buf[i] += (phase * 2.0 * std::f32::consts::PI).sin() * (-18.0 * t).exp() * rr * 0.9;
+        buf[i] += (phase * 2.0 * std::f32::consts::PI).sin() * (-18.0 * t).exp() * 0.9;
     }
     normalize(&mut buf, 0.8);
+    // Release ramp AFTER normalize so the DC residual left by remove_dc also
+    // ramps to true silence — see the note in gen_move.
+    for i in 0..n {
+        buf[i] *= release_ramp(i, n, rel);
+    }
     to_i16(&buf)
 }
 
