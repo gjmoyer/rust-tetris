@@ -123,6 +123,31 @@ fn make_gem(color: Color) -> Texture2D {
     make_texture(GEM, GEM, buf)
 }
 
+/// Pure-white silhouette of the gem block, using the exact same outline as
+/// make_gem's dark border. The clear animation's wash and flash passes need a
+/// genuinely bright layer: draw_texture_ex tint is multiplicative, so it can
+/// never brighten a texture — the brightening must be an over-blend of this
+/// white shape instead.
+fn make_gem_silhouette() -> Texture2D {
+    let s = GEM as f32;
+    let mut buf = vec![0u8; (GEM as usize) * (GEM as usize) * 4];
+    let m = s * 0.05;
+    let bs = s - m * 2.0;
+    let c = s / 2.0;
+    let r = bs * 0.20;
+
+    for y in 0..GEM as i32 {
+        for x in 0..GEM as i32 {
+            let i = ((y * GEM as i32 + x) * 4) as usize;
+            let px = x as f32 + 0.5 - c;
+            let py = y as f32 + 0.5 - c;
+            let d_border = sd_rounded_rect(px, py, bs / 2.0 + 1.5, bs / 2.0 + 1.5, r + 1.5);
+            over(&mut buf, i, 1.0, 1.0, 1.0, coverage(d_border) * 0.95);
+        }
+    }
+    make_texture(GEM, GEM, buf)
+}
+
 /// Soft neon halo around the gem shape (drawn behind the gem).
 fn make_glow(color: Color) -> Texture2D {
     let s = GLOW as f32;
@@ -282,6 +307,8 @@ pub struct Textures {
     pub gems: [Texture2D; 7],
     pub glows: [Texture2D; 7],
     pub ghosts: [Texture2D; 7],
+    /// White gem-shaped silhouette for the clear-animation wash/flash.
+    pub gem_silhouette: Texture2D,
     pub background: Texture2D,
     pub panels: PanelCache,
 }
@@ -297,6 +324,7 @@ impl Textures {
             gems: gems.try_into().unwrap(),
             glows: glows.try_into().unwrap(),
             ghosts: ghosts.try_into().unwrap(),
+            gem_silhouette: make_gem_silhouette(),
             background: make_background(),
             panels: PanelCache::default(),
         }

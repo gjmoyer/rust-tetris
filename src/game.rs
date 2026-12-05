@@ -259,12 +259,16 @@ impl Game {
             y: p.y + dy,
             ..p
         };
+        let was_grounded = self.is_grounded();
         if self.collides(np) {
             return false;
         }
         self.current = Some(np);
         self.last_action_rotation = false;
-        if self.is_grounded() {
+        // Consume a lock-reset whenever either endpoint is grounded: mid-air
+        // wiggles stay free, but stepping off a ledge counts against the cap
+        // so ledge-hopping cannot stall the piece indefinitely.
+        if was_grounded || self.is_grounded() {
             self.reset_lock();
         }
         true
@@ -318,6 +322,7 @@ impl Game {
         }
         let from = p.rot;
         let to = (from as i32 + dir).rem_euclid(4) as u8;
+        let was_grounded = self.is_grounded();
         for (i, &(kx, ky)) in kicks(p.kind, from, to).iter().enumerate() {
             let np = Piece {
                 kind: p.kind,
@@ -329,7 +334,9 @@ impl Game {
                 self.current = Some(np);
                 self.last_action_rotation = true;
                 self.last_kick_index = i;
-                if self.is_grounded() {
+                // Same cap rule as try_move: a rotation that leaves (or lands
+                // on) the ground consumes a reset, mid-air spins stay free.
+                if was_grounded || self.is_grounded() {
                     self.reset_lock();
                 }
                 self.events.push(GameEvent::Rotate);
@@ -366,7 +373,11 @@ impl Game {
         }
         self.current = Some(np);
         self.score += 2 * dist as u64;
-        self.last_action_rotation = false;
+        // Deliberately NOT clearing last_action_rotation here: the standard
+        // TSD execution is rotate + hard drop, and guideline games credit the
+        // T-spin. The 3-corner test in detect_tspin still gates the award, so
+        // a mid-air rotate onto flat ground scores nothing. Gravity (not a
+        // player action) does clear the flag in gravity_step.
         self.events
             .push(GameEvent::HardDrop { distance: dist, piece: np });
         self.lock_piece();
@@ -593,7 +604,13 @@ impl Game {
                         self.lock_piece();
                     }
                 } else {
-                    self.lock_timer = 0.0;
+                    // The airborne zeroing is effectively a free lock-timer
+                    // reset; only grant it while the reset budget remains, so
+                    // ledge-hopping cannot stall a piece indefinitely once
+                    // MAX_LOCK_RESETS is spent.
+                    if self.lock_reset_count < MAX_LOCK_RESETS {
+                        self.lock_timer = 0.0;
+                    }
                     let interval = gravity_interval(self.level);
                     let eff = if soft_drop {
                         interval / SOFT_DROP_FACTOR
@@ -732,21 +749,35 @@ mod tests {
 
     #[test]
     fn line_clear_scores_single_double_triple_tetris() {
-        // Build a board with N full rows at the bottom and verify scores.
-        for (count, expected_base) in [(1u32, 100u64), (2, 300), (3, 500), (4, 800)] {
+        // End-to-end: fill the bottom `count` rows except column 0, then drop
+        // a vertical I into column 0 to complete them. A stray block high up
+        // keeps the clear from being a perfect clear. Level 1, first clear of
+        // the game: no combo or back-to-back bonus applies.
+        for (count, expected) in [(1u32, 100u64), (2, 300), (3, 500), (4, 800)] {
             let mut g = empty_game();
             g.level = 1;
-            // Fill the bottom `count` rows completely except leave a gap we
-            // will fill by locking a piece is complex; instead directly set rows.
+            put(&mut g, 5, 10);
             for r in (BOARD_H - count as usize)..BOARD_H {
-                for c in 0..BOARD_W as usize {
-                    g.board[r * BOARD_W as usize + c] = 1;
+                for c in 1..BOARD_W as i32 {
+                    put(&mut g, c, r as i32);
                 }
             }
-            // Trigger a lock that completes nothing new; instead call the
-            // scoring path by simulating a full-row detection via lock_piece is
-            // awkward, so we test line_score directly.
-            assert_eq!(Game::line_score(count, TSpinKind::None), expected_base);
+            g.current = Some(Piece {
+                kind: PieceType::I,
+                rot: 1,
+                x: -2,
+                y: 18,
+            });
+            g.hard_drop();
+            assert_eq!(g.score, expected, "wrong score for {}-line clear", count);
+            match g
+                .events
+                .iter()
+                .find(|e| matches!(e, GameEvent::LineClear { .. }))
+            {
+                Some(GameEvent::LineClear { count: c, .. }) => assert_eq!(*c, count),
+                _ => panic!("expected LineClear event for {} lines", count),
+            }
         }
     }
 
@@ -776,16 +807,18 @@ mod tests {
     #[test]
     fn remove_rows_shifts_stack_down() {
         let mut board = vec![0u8; (BOARD_W as usize) * BOARD_H];
-        // Put a marker in the bottom row.
         let bottom = (BOARD_H - 1) * BOARD_W as usize;
+        // Marker in the bottom row (which will be cleared) and a second
+        // marker one row up (which must shift down into the cleared row).
         board[bottom] = 7;
-        // Fill and clear the bottom row.
+        board[bottom - BOARD_W as usize] = 9;
         for c in 0..BOARD_W as usize {
             board[bottom + c] = 1;
         }
         remove_rows(&mut board, &[BOARD_H - 1]);
-        // The row that was second-from-bottom is now the bottom row.
-        // Everything shifted down by one; top row is empty.
+        // Everything shifted down by one: marker 9 now sits in the bottom
+        // row, and the vacated top row is empty.
+        assert_eq!(board[bottom], 9);
         assert!(board[..BOARD_W as usize].iter().all(|&c| c == 0));
     }
 
@@ -793,14 +826,15 @@ mod tests {
     fn hard_drop_adds_score_and_locks() {
         let mut g = empty_game();
         let before = g.score;
-        let start_y = g.current.unwrap().y;
+        let start = g.current.unwrap();
+        let dist = g.ghost().unwrap().y - start.y;
         g.hard_drop();
-        // Score should have increased by 2 * drop distance.
-        assert!(g.score >= before);
+        // Score increases by exactly 2 * drop distance.
+        assert_eq!(g.score, before + 2 * dist as u64);
         // After a hard drop the piece is locked; current is a new piece or the
         // game is over. Either way a piece should exist (fresh spawn).
         assert!(g.current.is_some() || g.state == GameState::GameOver);
-        assert!(start_y >= 0);
+        assert!(dist > 0);
     }
 
     #[test]
@@ -949,6 +983,177 @@ mod tests {
             .events
             .iter()
             .any(|e| matches!(e, GameEvent::TSpinNoClear { .. })));
+    }
+
+    #[test]
+    fn hard_drop_after_rotation_credits_tspin() {
+        // Round-2 code review #3: the standard TSD execution is rotate + hard
+        // drop, so hard_drop must NOT clear last_action_rotation. Same board
+        // as the gravity test: a T rotated in mid-air and hard-dropped into
+        // the pocket rests with three filled corners (a Mini T-spin, no line
+        // clear): 2*2 hard-drop points + 100 Mini = 104 at level 1.
+        let mut g = empty_game();
+        g.level = 1;
+        put(&mut g, 4, 17);
+        put(&mut g, 4, 19);
+        put(&mut g, 6, 19);
+        put(&mut g, 5, 20);
+        g.current = Some(Piece {
+            kind: PieceType::T,
+            rot: 0,
+            x: 4,
+            y: 15,
+        });
+        assert!(g.rotate_cw()); // rot0 -> rot1 via kick (0,0) in mid-air
+        assert!(g.last_action_rotation);
+        g.hard_drop(); // falls 2 rows into the pocket and locks
+        // The T's cells (rot1 at (4,17)) are merged into the board; T is
+        // color index 2, so board value 3.
+        assert_eq!(g.board_cell(5, 17), 3);
+        assert_eq!(g.board_cell(5, 19), 3);
+        assert_eq!(g.score, 104);
+        match g.events.last() {
+            Some(GameEvent::TSpinNoClear { kind, points }) => {
+                assert_eq!(*kind, TSpinKind::Mini);
+                assert_eq!(*points, 100);
+            }
+            _ => panic!("expected TSpinNoClear event"),
+        }
+    }
+
+    #[test]
+    fn face_kick_upgrades_mini_to_full() {
+        // Guideline rule: a T-spin performed with the 5th ("face") kick
+        // counts as Full even with only one front corner filled.
+        //
+        // Board: blocks at (4,17), (3,19), (3,21), (5,19). A T at rot0 (4,17)
+        // rotating CW: kicks 0-3 all collide, kick 4 (-1,+2 screen) lands it
+        // at rot1 (3,19) with three total corners and one front corner.
+        let mut g = empty_game();
+        g.level = 1;
+        put(&mut g, 4, 17);
+        put(&mut g, 3, 19);
+        put(&mut g, 3, 21);
+        put(&mut g, 5, 19);
+        g.current = Some(Piece {
+            kind: PieceType::T,
+            rot: 0,
+            x: 4,
+            y: 17,
+        });
+        assert!(g.rotate_cw());
+        assert_eq!(g.last_kick_index, 4);
+        assert_eq!(g.current.unwrap().x, 3);
+        assert_eq!(g.current.unwrap().y, 19);
+        g.lock_piece();
+        // Full T-spin with no clear: 400 at level 1 (a Mini would be 100).
+        assert_eq!(g.score, 400);
+        match g.events.last() {
+            Some(GameEvent::TSpinNoClear { kind, points }) => {
+                assert_eq!(*kind, TSpinKind::Full);
+                assert_eq!(*points, 400);
+            }
+            _ => panic!("expected TSpinNoClear event"),
+        }
+    }
+
+    #[test]
+    fn pause_during_clearing_freezes_and_resumes() {
+        // Round-2 code review: pause is allowed mid-clear; the clear timer
+        // must freeze exactly where it is and resume to the Clearing state.
+        let mut g = empty_game();
+        g.level = 1;
+        put(&mut g, 5, 10); // stray block: no perfect-clear bonus
+        for c in 1..BOARD_W as i32 {
+            put(&mut g, c, 21);
+        }
+        g.current = Some(Piece {
+            kind: PieceType::I,
+            rot: 1,
+            x: -2,
+            y: 18,
+        });
+        g.hard_drop();
+        assert_eq!(g.state, GameState::Clearing);
+        assert_eq!(g.clearing_rows, vec![21]);
+
+        g.tick(0.1, false); // clear_timer = 0.1
+        g.pause();
+        assert_eq!(g.state, GameState::Paused);
+        g.tick(0.5, false); // must NOT advance the clear timer
+        assert_eq!(g.clear_timer, 0.1);
+        assert_eq!(g.clearing_rows, vec![21]);
+
+        g.resume();
+        assert_eq!(g.state, GameState::Clearing);
+        g.tick(CLEAR_DURATION, false); // 0.1 + 0.3 >= CLEAR_DURATION -> finish
+        assert_eq!(g.state, GameState::Playing);
+        assert!(g.clearing_rows.is_empty());
+        // Row 21 was removed: the stray block shifted down one row.
+        assert_eq!(g.board_cell(5, 11), 1);
+        assert_eq!(g.board_cell(5, 10), 0);
+    }
+
+    #[test]
+    fn ledge_hop_consumes_resets_and_cannot_stall() {
+        // Round-2 code review #1: moving or rotating a piece off a ledge must
+        // consume lock-reset budget, and once the budget is spent the airborne
+        // zeroing in tick() must not grant a free timer reset.
+        //
+        // Setup: a single block at (4,21); an O piece resting on it at (3,19).
+        // Moving right twice steps the piece off the ledge into mid-air.
+
+        // Part A — with budget left, each grounded-endpoint move consumes one.
+        let mut g = empty_game();
+        put(&mut g, 4, 21);
+        g.current = Some(Piece {
+            kind: PieceType::O,
+            rot: 0,
+            x: 3,
+            y: 19,
+        });
+        assert!(g.is_grounded());
+        assert!(g.try_move(1, 0)); // still grounded -> consumes 1
+        assert_eq!(g.lock_reset_count, 1);
+        g.lock_timer = 0.4;
+        assert!(g.try_move(1, 0)); // steps off the ledge -> consumes 1, resets timer
+        assert_eq!(g.lock_reset_count, 2);
+        assert_eq!(g.lock_timer, 0.0);
+        assert!(!g.is_grounded());
+        g.tick(0.01, false); // airborne, budget left -> timer stays zeroed
+        assert_eq!(g.lock_timer, 0.0);
+
+        // Mid-air wiggles stay free.
+        let mut g = empty_game();
+        g.current = Some(Piece {
+            kind: PieceType::O,
+            rot: 0,
+            x: 3,
+            y: 10,
+        });
+        assert!(!g.is_grounded());
+        assert!(g.try_move(1, 0));
+        assert!(g.try_move(-1, 0));
+        assert_eq!(g.lock_reset_count, 0);
+
+        // Part B — budget spent: stepping off a ledge no longer resets, and
+        // the airborne zeroing is withheld, so the piece cannot stall.
+        let mut g = empty_game();
+        put(&mut g, 4, 21);
+        g.current = Some(Piece {
+            kind: PieceType::O,
+            rot: 0,
+            x: 3,
+            y: 19,
+        });
+        g.lock_reset_count = MAX_LOCK_RESETS;
+        g.lock_timer = 0.3;
+        assert!(g.try_move(1, 0)); // grounded, budget spent -> no reset
+        assert_eq!(g.lock_timer, 0.3);
+        assert!(g.try_move(1, 0)); // off the ledge -> no reset, no free zeroing
+        assert!(!g.is_grounded());
+        g.tick(0.01, false);
+        assert_eq!(g.lock_timer, 0.3); // timer survives the airborne phase
     }
 
     #[test]

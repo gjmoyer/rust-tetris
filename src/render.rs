@@ -35,15 +35,6 @@ pub fn piece_color(kind: PieceType) -> Color {
     PIECE_COLORS[kind.color_index()]
 }
 
-fn lerp_color(a: Color, b: Color, t: f32) -> Color {
-    Color::new(
-        a.r + (b.r - a.r) * t,
-        a.g + (b.g - a.g) * t,
-        a.b + (b.b - a.b) * t,
-        a.a + (b.a - a.a) * t,
-    )
-}
-
 // ---------------------------------------------------------------------------
 // Layout
 // ---------------------------------------------------------------------------
@@ -118,7 +109,9 @@ fn draw_text_c(text: &str, cx: f32, baseline_y: f32, size: f32, color: Color) {
 /// Draw centered text, shrinking the font until it fits `max_w`. Used for the
 /// score readout, which can outgrow the panel at high scores.
 fn draw_text_fit(text: &str, cx: f32, baseline_y: f32, max_size: f32, max_w: f32, color: Color) {
-    let mut size = max_size;
+    // Floor guard: a non-positive or NaN max_size would otherwise reach the
+    // u16 font-size cast as 0.
+    let mut size = max_size.clamp(1.0, 65535.0);
     while size > 6.0 && text_width(text, size) > max_w {
         size *= 0.9;
     }
@@ -193,7 +186,10 @@ fn draw_block(tex: &Textures, x: f32, y: f32, size: f32, color_idx: usize, glow:
 }
 
 /// Clearing blocks shrink and fade with a quadratic ease, washed toward white
-/// and finished with an inset white flash during the first half of the anim.
+/// and finished with a bright inset flash during the first half of the anim.
+/// The wash/flash layers are the white gem silhouette blended OVER the gem:
+/// draw_texture_ex tint is multiplicative and can never brighten, so the
+/// brightening has to be an over-blend of a genuinely white texture.
 fn draw_block_clearing(
     tex: &Textures,
     x: f32,
@@ -205,26 +201,34 @@ fn draw_block_clearing(
     let fade = (1.0 - prog) * (1.0 - prog);
     let s = size * (1.0 - prog * 0.5);
     let inset = (size - s) * 0.5;
-    let tint = lerp_color(
-        PIECE_COLORS[color_idx],
-        Color::new(1.0, 1.0, 1.0, 1.0),
-        prog * 0.8,
-    );
     let params = DrawTextureParams {
         dest_size: Some(vec2(s, s)),
         ..DrawTextureParams::default()
     };
+    // Base gem: own color, fading out.
     draw_texture_ex(
         &tex.gems[color_idx],
         x + inset,
         y + inset,
-        Color::new(tint.r, tint.g, tint.b, fade),
+        Color::new(1.0, 1.0, 1.0, fade),
         params.clone(),
     );
+    // White wash: grows as the animation progresses.
+    let wash = prog * 0.8;
+    if wash > 0.0 {
+        draw_texture_ex(
+            &tex.gem_silhouette,
+            x + inset,
+            y + inset,
+            Color::new(1.0, 1.0, 1.0, wash),
+            params.clone(),
+        );
+    }
+    // White flash: bright inset burst, strongest on the first frame.
     if prog < 0.5 {
         let flash = 1.0 - prog * 2.0;
         draw_texture_ex(
-            &tex.gems[color_idx],
+            &tex.gem_silhouette,
             x + inset,
             y + inset,
             Color::new(1.0, 1.0, 1.0, flash * 0.75),
@@ -371,7 +375,8 @@ fn draw_field_panel(tex: &Textures, layout: &Layout, ox: f32, oy: f32) {
 fn draw_grid(tex: &Textures, layout: &Layout, ox: f32, oy: f32) {
     let _ = tex;
     let gc = Color::new(1.0, 1.0, 1.0, 0.10);
-    for c in 0..BOARD_W {
+    // 0..=BOARD_W so the right edge of the field gets a line too.
+    for c in 0..=BOARD_W {
         let x = layout.field_x + c as f32 * layout.cell + ox;
         draw_line(
             x,
@@ -414,15 +419,15 @@ fn draw_particles(fx: &Fx, ox: f32, oy: f32) {
     }
 }
 
-fn draw_popups(fx: &Fx) {
+fn draw_popups(fx: &Fx, ox: f32, oy: f32) {
     for p in fx.popups.iter() {
         let t = (p.life / p.max_life).clamp(0.0, 1.0);
         let a = t.min(1.0);
         let size = p.size * (0.8 + 0.2 * t);
         draw_text_outline(
             &p.text,
-            p.x,
-            p.y,
+            p.x + ox,
+            p.y + oy,
             size,
             Color::new(p.color.r, p.color.g, p.color.b, a),
             Color::new(0.0, 0.0, 0.0, a * 0.8),
@@ -469,10 +474,10 @@ fn draw_side_panels(tex: &Textures, game: &Game, layout: &Layout, time: f32) {
     // controls list
     let cy = fy + hold_h + pw * 0.35;
     let controls = [
-        ("\u{2190} \u{2192}", "Move"),
-        ("\u{2193}", "Soft Drop"),
+        ("LEFT/RIGHT", "Move"),
+        ("DOWN", "Soft Drop"),
         ("SPACE", "Hard Drop"),
-        ("\u{2191} / X", "Rotate CW"),
+        ("UP / X", "Rotate CW"),
         ("Z", "Rotate CCW"),
         ("C", "Hold"),
         ("P / ESC", "Pause"),
@@ -650,7 +655,9 @@ pub fn draw_game(game: &Game, fx: &Fx, layout: &Layout, time: f32, tex: &Texture
             if v != 0 {
                 let color_idx = ((v - 1) as usize).min(6);
                 let (x, y) = cell_to_screen(layout, bx, by as i32, ox, oy);
-                if game.state == GameState::Clearing && game.clearing_rows.contains(&by) {
+                // Gate on clearing_rows (not the state) so the fade stays
+                // frozen in place when the player pauses mid-clear.
+                if !game.clearing_rows.is_empty() && game.clearing_rows.contains(&by) {
                     let prog = (game.clear_timer / CLEAR_DURATION).clamp(0.0, 1.0);
                     draw_block_clearing(tex, x, y, layout.cell, color_idx, prog);
                 } else {
@@ -674,7 +681,7 @@ pub fn draw_game(game: &Game, fx: &Fx, layout: &Layout, time: f32, tex: &Texture
     // when they drift over the HUD.
     draw_side_panels(tex, game, layout, time);
     draw_particles(fx, ox, oy);
-    draw_popups(fx);
+    draw_popups(fx, ox, oy);
 
     if fx.flash > 0.01 {
         draw_rectangle(
@@ -760,7 +767,7 @@ pub fn draw_title(time: f32, high_score: u64, tex: &Textures) {
 
     // controls footer
     let footer =
-        "\u{2190}\u{2192} Move    \u{2191}/X Rotate    Z Rotate CCW    SPACE Hard Drop    C Hold    P Pause    M Mute";
+        "LEFT/RIGHT Move    UP/X Rotate    Z Rotate CCW    SPACE Hard Drop    C Hold    P Pause    M Mute";
     draw_text_c(
         footer,
         cx,
@@ -774,17 +781,19 @@ pub fn draw_title(time: f32, high_score: u64, tex: &Textures) {
 // Overlays
 // ---------------------------------------------------------------------------
 
-pub fn draw_pause_overlay() {
+/// `fade` (0..1) fades the whole overlay in after the pause trigger.
+pub fn draw_pause_overlay(fade: f32) {
+    let fade = fade.clamp(0.0, 1.0);
     let sw = screen_width();
     let sh = screen_height();
-    draw_rectangle(0.0, 0.0, sw, sh, Color::new(0.0, 0.0, 0.05, 0.6));
+    draw_rectangle(0.0, 0.0, sw, sh, Color::new(0.0, 0.0, 0.05, 0.6 * fade));
     draw_text_outline(
         "PAUSED",
         sw / 2.0,
         sh * 0.46,
         sh * 0.09,
-        Color::new(1.0, 1.0, 1.0, 1.0),
-        Color::new(0.1, 0.2, 0.5, 0.9),
+        Color::new(1.0, 1.0, 1.0, fade),
+        Color::new(0.1, 0.2, 0.5, 0.9 * fade),
         3.0,
     );
     draw_text_c(
@@ -792,12 +801,19 @@ pub fn draw_pause_overlay() {
         sw / 2.0,
         sh * 0.56,
         sh * 0.028,
-        Color::new(0.8, 0.85, 1.0, 0.8),
+        Color::new(0.8, 0.85, 1.0, 0.8 * fade),
     );
 }
 
-/// `reveal` (0..1) fades the whole overlay in after the game-over trigger.
-pub fn draw_gameover_overlay(game: &Game, high_score: u64, is_new_record: bool, reveal: f32) {
+/// `reveal` (0..1) fades the whole overlay in after the game-over trigger;
+/// `time` drives the high-score pulse (injected so the function stays pure).
+pub fn draw_gameover_overlay(
+    game: &Game,
+    high_score: u64,
+    is_new_record: bool,
+    reveal: f32,
+    time: f32,
+) {
     let reveal = reveal.clamp(0.0, 1.0);
     let sw = screen_width();
     let sh = screen_height();
@@ -820,9 +836,9 @@ pub fn draw_gameover_overlay(game: &Game, high_score: u64, is_new_record: bool, 
     );
 
     if is_new_record {
-        let pulse = (0.7 + 0.3 * (get_time() as f32 * 5.0).sin()) * reveal;
+        let pulse = (0.7 + 0.3 * (time * 5.0).sin()) * reveal;
         draw_text_c(
-            "\u{2605} NEW HIGH SCORE \u{2605}",
+            "* NEW HIGH SCORE *",
             sw / 2.0,
             sh * 0.44,
             sh * 0.035,
@@ -857,7 +873,7 @@ pub fn draw_gameover_overlay(game: &Game, high_score: u64, is_new_record: bool, 
     }
 
     draw_text_c(
-        "Press R to play again  \u{2022}  ESC for menu",
+        "Press R to play again  -  ESC for menu",
         sw / 2.0,
         sh * 0.80,
         sh * 0.026,

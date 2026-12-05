@@ -36,6 +36,10 @@ fn main() {
     write_wav("assets/music.wav", &gen_music(), MUSIC_RATE);
 
     println!("cargo:rerun-if-changed=build.rs");
+    // Regenerate if the generated WAVs are deleted or hand-edited. Cargo
+    // fingerprints this path AFTER the script's writes complete, so the WAVs
+    // we just wrote do not trigger a re-run on the next build (no loop).
+    println!("cargo:rerun-if-changed=assets");
 }
 
 // ---------------------------------------------------------------------------
@@ -60,6 +64,14 @@ fn write_wav(path: &str, samples: &[i16], rate: u32) {
     buf.extend_from_slice(&data_size.to_le_bytes());
     for s in samples {
         buf.extend_from_slice(&s.to_le_bytes());
+    }
+    // Idempotent write: only touch the file when the bytes actually change.
+    // This keeps `rerun-if-changed=assets` from forming a rebuild loop — a
+    // no-op regeneration leaves the asset mtimes untouched.
+    if let Ok(existing) = std::fs::read(path) {
+        if existing == buf {
+            return;
+        }
     }
     let mut f = std::fs::File::create(path).unwrap();
     f.write_all(&buf).unwrap();
@@ -97,10 +109,15 @@ impl Noise {
 }
 
 /// Simple one-pole lowpass to soften harsh waveforms.
+///
+/// Coefficient uses the bilinear-transform prewarping so the response hits
+/// exactly -3 dB at `cutoff` (the naive RC form alpha = dt/(rc+dt) lands a
+/// bit low at high cutoffs relative to the sample rate).
 fn lowpass(input: &[f32], cutoff: f32, rate: u32) -> Vec<f32> {
-    let rc = 1.0 / (2.0 * std::f32::consts::PI * cutoff);
-    let dt = 1.0 / rate as f32;
-    let alpha = dt / (rc + dt);
+    let w = 2.0 * std::f32::consts::PI * cutoff / rate as f32;
+    let k = 2.0 - w.cos();
+    let b = k - (k * k - 1.0).max(0.0).sqrt();
+    let alpha = 1.0 - b;
     let mut out = Vec::with_capacity(input.len());
     let mut prev = 0.0f32;
     for &x in input {
@@ -312,11 +329,18 @@ fn gen_lock() -> Vec<i16> {
     let rate = SFX_RATE;
     let n = (0.10 * rate as f32) as usize;
     let mut buf = vec![0.0; n];
+    // Release ramp so the buffer ends at silence (the exponential decays
+    // alone still leave ~8% residual at the end).
+    let rel = (0.008 * rate as f32) as usize;
     let mut noise = Noise::new(22);
     for i in 0..n {
         let t = i as f32 / rate as f32;
-        buf[i] += noise.next() * (-40.0 * t).exp() * 0.3;
-        buf[i] += (130.0 * t * 2.0 * std::f32::consts::PI).sin() * (-25.0 * t).exp() * 0.6;
+        let rr = release_ramp(i, n, rel);
+        // 1.5 ms attack on the noise so its onset isn't an abrupt transient
+        // (the sine thud starts at sin(0)=0, so only the noise needs this).
+        let atk = (t / 0.0015).min(1.0);
+        buf[i] += noise.next() * (-40.0 * t).exp() * rr * atk * 0.3;
+        buf[i] += (130.0 * t * 2.0 * std::f32::consts::PI).sin() * (-25.0 * t).exp() * rr * 0.6;
     }
     normalize(&mut buf, 0.6);
     to_i16(&buf)
@@ -327,16 +351,21 @@ fn gen_harddrop() -> Vec<i16> {
     let n = (0.16 * rate as f32) as usize;
     let mut buf = vec![0.0; n];
     let mut noise = Noise::new(33);
+    // Release ramp so the buffer ends at silence.
+    let rel = (0.010 * rate as f32) as usize;
     // The thud sweeps 120 -> 60 Hz; integrate the frequency into a phase.
     // (The old f(t) * t form chirped at the wrong pitch.)
     let mut phase = 0.0f32;
     for i in 0..n {
         let t = i as f32 / rate as f32;
+        let rr = release_ramp(i, n, rel);
+        // 1.5 ms attack on the impact noise (see gen_lock).
+        let atk = (t / 0.0015).min(1.0);
         // heavy thud + impact noise
-        buf[i] += noise.next() * (-25.0 * t).exp() * 0.5;
+        buf[i] += noise.next() * (-25.0 * t).exp() * rr * atk * 0.5;
         let f = 60.0 + 60.0 * (-20.0 * t).exp();
         phase += f / rate as f32;
-        buf[i] += (phase * 2.0 * std::f32::consts::PI).sin() * (-18.0 * t).exp() * 0.9;
+        buf[i] += (phase * 2.0 * std::f32::consts::PI).sin() * (-18.0 * t).exp() * rr * 0.9;
     }
     normalize(&mut buf, 0.8);
     to_i16(&buf)
@@ -344,7 +373,9 @@ fn gen_harddrop() -> Vec<i16> {
 
 fn gen_hold() -> Vec<i16> {
     let rate = SFX_RATE;
-    let n = (0.09 * rate as f32) as usize;
+    // 0.10s so the second note's release (starts 0.045 + 0.05 dur) is not
+    // truncated at the buffer end.
+    let n = (0.10 * rate as f32) as usize;
     let mut buf = vec![0.0; n];
     // two-tone chime
     note(&mut buf, rate, 0.0, 0.05, 660.0, 0.4, Wave::Sine, 0.002, 0.02);

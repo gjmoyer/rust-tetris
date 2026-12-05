@@ -168,19 +168,20 @@ impl Audio {
             Some(s) => s,
             None => return,
         };
-        // The music bed counts against the ceiling while it loops.
+        // The music bed counts against the ceiling while it loops. It is
+        // subtracted here but NOT folded into self.energy (which tracks the
+        // SFX window only) — folding it in would double-count the bed on
+        // every subsequent play() call.
         let bed = if self.music_playing && !self.muted {
             self.music_volume * 0.85 // music.wav peaks at 0.85
         } else {
             0.0
         };
         let amp = weight * self.sfx_volume;
-        let projected = self.energy + bed + amp;
-        let scale = if projected > LIMIT_CEIL {
-            LIMIT_CEIL / projected
-        } else {
-            1.0
-        };
+        // Room left for this SFX after the running SFX energy and the bed.
+        let headroom = (LIMIT_CEIL - self.energy - bed).max(0.0);
+        // Scale this SFX down just enough to fit; never boost it.
+        let scale = if amp > headroom { headroom / amp } else { 1.0 };
         play_sound(
             snd,
             PlaySoundParams {
@@ -188,7 +189,7 @@ impl Audio {
                 volume: self.sfx_volume * scale,
             },
         );
-        self.energy = projected * scale; // == min(projected, LIMIT_CEIL)
+        self.energy += amp * scale; // SFX-only energy window
     }
 
     // Each wrapper clones the (Arc-backed) Sound out of `self` first, so the

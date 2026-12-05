@@ -84,6 +84,8 @@ struct App {
     pending: Option<PendingAction>,
     /// Time since the game-over trigger, for the overlay fade-in.
     gameover_t: f32,
+    /// Time since the pause trigger, for the pause-overlay fade-in.
+    pause_t: f32,
     /// Countdown gating the move SFX during ARR repeats.
     move_sfx_cooldown: f32,
     /// True when a HardDrop was consumed this frame; suppresses the Lock thud
@@ -97,6 +99,8 @@ fn fresh_seed() -> u64 {
 }
 
 fn home_dir() -> std::path::PathBuf {
+    // Fallback to "." if HOME is unset: acceptable for a game, but it means
+    // the score file would land in the working directory in that case.
     std::env::var_os("HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("."))
@@ -149,7 +153,13 @@ fn save_high_score(score: u64) {
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let _ = std::fs::write(dir.join("highscore.txt"), format!("{}", score));
+    // Atomic save: write a temp file, then rename over the target. A reader
+    // in another process can never observe a partially written file.
+    let tmp = dir.join("highscore.txt.tmp");
+    let final_path = dir.join("highscore.txt");
+    if std::fs::write(&tmp, format!("{}", score)).is_ok() {
+        let _ = std::fs::rename(&tmp, &final_path);
+    }
 }
 
 impl App {
@@ -168,6 +178,7 @@ impl App {
             seed,
             pending: None,
             gameover_t: 0.0,
+            pause_t: 0.0,
             move_sfx_cooldown: 0.0,
             hard_drop_frame: false,
         }
@@ -234,6 +245,7 @@ impl App {
             match self.game.state {
                 GameState::Playing | GameState::Clearing => {
                     self.game.pause();
+                    self.pause_t = 0.0;
                     self.audio.play_pause();
                     self.audio.pause_music();
                 }
@@ -246,7 +258,11 @@ impl App {
             }
         }
 
-        if self.game.state == GameState::Paused || self.game.state == GameState::GameOver {
+        if self.game.state == GameState::Paused {
+            self.pause_t += dt;
+            return;
+        }
+        if self.game.state == GameState::GameOver {
             return;
         }
 
@@ -323,33 +339,34 @@ impl App {
         let right = is_key_down(KeyCode::Right);
 
         if is_key_pressed(KeyCode::Left) && !right {
-            if clearing {
-                self.pending = Some(PendingAction::MoveLeft);
-            } else {
-                self.game.move_left();
-            }
-            self.das.direction = -1;
-            self.das.timer = 0.0;
-            self.das.repeating = false;
-            self.das.arr_accum = 0.0;
+            self.das_arm(-1, clearing);
         } else if is_key_pressed(KeyCode::Right) && !left {
-            if clearing {
-                self.pending = Some(PendingAction::MoveRight);
-            } else {
-                self.game.move_right();
-            }
-            self.das.direction = 1;
-            self.das.timer = 0.0;
-            self.das.repeating = false;
-            self.das.arr_accum = 0.0;
+            self.das_arm(1, clearing);
         }
 
         if self.das.direction != 0 {
             let held = if self.das.direction == -1 { left } else { right };
             if !held {
-                self.das.reset();
-                return;
+                // If the opposite direction is still held, re-arm for it
+                // immediately instead of going dead until a fresh press
+                // (e.g. Right was pressed while Left was held, then Left
+                // was released).
+                let other = if self.das.direction == -1 { right } else { left };
+                if other {
+                    self.das_arm(-self.das.direction, clearing);
+                } else {
+                    self.das.reset();
+                    return;
+                }
             }
+        } else if left != right {
+            // Fallback: exactly one direction is held but DAS is not armed
+            // (e.g. both keys were pressed on the same frame). Arm the held
+            // one so it is not ignored until a physical re-press.
+            self.das_arm(if left { -1 } else { 1 }, clearing);
+        }
+
+        if self.das.direction != 0 {
             self.das.timer += dt;
             if !self.das.repeating {
                 if self.das.timer >= DAS {
@@ -370,6 +387,25 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    /// Arm DAS for `dir`: immediate step, then charge toward auto-repeat.
+    fn das_arm(&mut self, dir: i32, clearing: bool) {
+        self.das.direction = dir;
+        self.das.timer = 0.0;
+        self.das.repeating = false;
+        self.das.arr_accum = 0.0;
+        if clearing {
+            self.pending = Some(if dir == -1 {
+                PendingAction::MoveLeft
+            } else {
+                PendingAction::MoveRight
+            });
+        } else if dir == -1 {
+            self.game.move_left();
+        } else {
+            self.game.move_right();
         }
     }
 
@@ -574,7 +610,9 @@ impl App {
             Screen::Playing => {
                 render::draw_game(&self.game, &self.fx, &self.layout, get_time() as f32, &self.tex);
                 if self.game.state == GameState::Paused {
-                    render::draw_pause_overlay();
+                    // Smoothstep fade-in, matching the game-over overlay.
+                    let t = (self.pause_t / 0.15).clamp(0.0, 1.0);
+                    render::draw_pause_overlay(t * t * (3.0 - 2.0 * t));
                 }
             }
             Screen::GameOver => {
@@ -587,6 +625,7 @@ impl App {
                     self.high_score,
                     self.is_new_record,
                     reveal,
+                    get_time() as f32,
                 );
             }
         }
