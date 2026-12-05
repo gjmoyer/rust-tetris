@@ -98,6 +98,43 @@ pub struct Audio {
     fade_out: Option<f32>,
 }
 
+/// A one-shot sound effect, used to collect and priority-sort the audio
+/// launches within a single frame. The bus limiter is launch-time-only, so the
+/// order sounds are launched decides who gets headroom; sorting celebration
+/// fanfares first guarantees they are never silenced behind an earlier impact.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Sfx {
+    Move,
+    Rotate,
+    Hold,
+    Lock,
+    HardDrop,
+    Clear,
+    Tetris,
+    TSpin,
+    Combo,
+    LevelUp,
+    GameOver,
+    Pause,
+    Select,
+}
+
+impl Sfx {
+    /// Launch priority, highest first. Primary feedback (fanfares, line-clear
+    /// chimes, the game-over sting) outranks the level-up chime, which outranks
+    /// impact thuds, which outrank incidental blips. Ties keep their original
+    /// (event) order because the sort is stable.
+    fn priority(self) -> u8 {
+        match self {
+            Sfx::Tetris | Sfx::TSpin | Sfx::Clear | Sfx::GameOver => 5,
+            Sfx::LevelUp => 4,
+            Sfx::HardDrop | Sfx::Combo => 3,
+            Sfx::Lock | Sfx::Hold => 2,
+            Sfx::Move | Sfx::Rotate | Sfx::Pause | Sfx::Select => 1,
+        }
+    }
+}
+
 impl Audio {
     pub async fn new() -> Self {
         let mut s_move = None;
@@ -171,9 +208,15 @@ impl Audio {
         // The music bed counts against the ceiling while it loops. It is
         // subtracted here but NOT folded into self.energy (which tracks the
         // SFX window only) — folding it in would double-count the bed on
-        // every subsequent play() call.
+        // every subsequent play() call. Use the ACTUAL ducked level (not the
+        // unducked target) so a line clear's dip frees headroom for the
+        // fanfare instead of reserving space the music is no longer using.
         let bed = if self.music_playing && !self.muted {
-            self.music_volume * 0.85 // music.wav peaks at 0.85
+            let mut b = self.music_volume * 0.85; // music.wav peaks at 0.85
+            if self.duck_timer > 0.0 {
+                b *= DUCK_LEVEL;
+            }
+            b
         } else {
             0.0
         };
@@ -246,6 +289,36 @@ impl Audio {
     pub fn play_select(&mut self) {
         let s = self.s_select.clone();
         self.play(&s, 0.45);
+    }
+
+    /// Play one cue by kind (dispatches to the matching one-shot).
+    pub fn play_cue(&mut self, cue: Sfx) {
+        match cue {
+            Sfx::Move => self.play_move(),
+            Sfx::Rotate => self.play_rotate(),
+            Sfx::Lock => self.play_lock(),
+            Sfx::HardDrop => self.play_harddrop(),
+            Sfx::Hold => self.play_hold(),
+            Sfx::Clear => self.play_clear(),
+            Sfx::Tetris => self.play_tetris(),
+            Sfx::TSpin => self.play_tspin(),
+            Sfx::Combo => self.play_combo(),
+            Sfx::LevelUp => self.play_levelup(),
+            Sfx::GameOver => self.play_gameover(),
+            Sfx::Pause => self.play_pause(),
+            Sfx::Select => self.play_select(),
+        }
+    }
+
+    /// Play a batch of cues in priority order (highest first; ties keep their
+    /// original order). Launching the most important sound first keeps a
+    /// celebration fanfare from being starved by an earlier impact thud in the
+    /// same frame's burst.
+    pub fn play_cues(&mut self, mut cues: Vec<Sfx>) {
+        cues.sort_by(|a, b| b.priority().cmp(&a.priority()));
+        for cue in cues {
+            self.play_cue(cue);
+        }
     }
 
     /// Per-frame bookkeeping: limiter release, music duck expiry, and the

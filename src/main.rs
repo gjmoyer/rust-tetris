@@ -11,7 +11,7 @@ mod render;
 mod rng;
 mod textures;
 
-use audio::Audio;
+use audio::{Audio, Sfx};
 use fx::Fx;
 use game::{Game, GameEvent, GameState, TSpinKind, BOARD_W};
 use macroquad::prelude::*;
@@ -202,7 +202,7 @@ impl App {
         self.move_sfx_cooldown = 0.0;
         self.hard_drop_frame = false;
         self.screen = Screen::Playing;
-        self.audio.play_select();
+        self.audio.play_cue(Sfx::Select);
         self.audio.start_music();
     }
 
@@ -241,7 +241,7 @@ impl App {
         }
         if is_key_pressed(KeyCode::Escape) {
             self.screen = Screen::Title;
-            self.audio.play_select();
+            self.audio.play_cue(Sfx::Select);
         }
     }
 
@@ -253,12 +253,12 @@ impl App {
                 GameState::Playing | GameState::Clearing => {
                     self.game.pause();
                     self.pause_t = 0.0;
-                    self.audio.play_pause();
+                    self.audio.play_cue(Sfx::Pause);
                     self.audio.pause_music();
                 }
                 GameState::Paused => {
                     self.game.resume();
-                    self.audio.play_pause();
+                    self.audio.play_cue(Sfx::Pause);
                     self.audio.resume_music();
                 }
                 GameState::GameOver => {}
@@ -433,21 +433,25 @@ impl App {
 
     fn consume_events(&mut self) {
         self.hard_drop_frame = false;
+        // Collect one-shots and launch them in priority order so a celebration
+        // fanfare is never starved by an earlier impact thud (the bus limiter
+        // is launch-time-only). See Audio::play_cues.
+        let mut cues: Vec<Sfx> = Vec::new();
         let events = std::mem::take(&mut self.game.events);
         for ev in events {
             match ev {
                 GameEvent::Move => {
                     // Rate-limit the blip so ARR repeats stay pleasant.
                     if self.move_sfx_cooldown <= 0.0 {
-                        self.audio.play_move();
+                        cues.push(Sfx::Move);
                         self.move_sfx_cooldown = MOVE_SFX_COOLDOWN;
                     }
                 }
-                GameEvent::Rotate => self.audio.play_rotate(),
-                GameEvent::Hold => self.audio.play_hold(),
+                GameEvent::Rotate => cues.push(Sfx::Rotate),
+                GameEvent::Hold => cues.push(Sfx::Hold),
                 GameEvent::HardDrop { distance, piece } => {
                     self.hard_drop_frame = true;
-                    self.audio.play_harddrop();
+                    cues.push(Sfx::HardDrop);
                     self.fx.add_shake(3.0 + (distance as f32).min(12.0) * 0.7);
                     let color = render::piece_color(piece.kind);
                     for &(cx, cy) in piece.kind.cells(piece.rot).iter() {
@@ -459,7 +463,7 @@ impl App {
                     // A hard drop already made its own impact sound this
                     // frame; the lock thud underneath it would just clip.
                     if !self.hard_drop_frame {
-                        self.audio.play_lock();
+                        cues.push(Sfx::Lock);
                     }
                     let color = render::piece_color(piece.kind);
                     for &(cx, cy) in piece.kind.cells(piece.rot).iter() {
@@ -475,11 +479,11 @@ impl App {
                     points,
                 } => {
                     if tspin != TSpinKind::None {
-                        self.audio.play_tspin();
+                        cues.push(Sfx::TSpin);
                     } else if count >= 4 {
-                        self.audio.play_tetris();
+                        cues.push(Sfx::Tetris);
                     } else {
-                        self.audio.play_clear();
+                        cues.push(Sfx::Clear);
                     }
                     // Dip the music so the clear punches through the mix.
                     self.audio.duck_music();
@@ -534,7 +538,7 @@ impl App {
                     }
                 }
                 GameEvent::Combo(n) => {
-                    self.audio.play_combo();
+                    cues.push(Sfx::Combo);
                     let cx = self.layout.field_x + self.layout.field_w / 2.0;
                     let cy = self.layout.field_y + self.layout.field_h * 0.62;
                     self.fx.popup(
@@ -546,7 +550,7 @@ impl App {
                     );
                 }
                 GameEvent::LevelUp(new_level) => {
-                    self.audio.play_levelup();
+                    cues.push(Sfx::LevelUp);
                     self.fx.add_flash(0.25);
                     let cx = self.layout.field_x + self.layout.field_w / 2.0;
                     let cy = self.layout.field_y + self.layout.field_h * 0.30;
@@ -559,7 +563,7 @@ impl App {
                     );
                 }
                 GameEvent::TSpinNoClear { kind, points } => {
-                    self.audio.play_tspin();
+                    cues.push(Sfx::TSpin);
                     self.fx.add_shake(2.5);
                     let cx = self.layout.field_x + self.layout.field_w / 2.0;
                     let cy = self.layout.field_y + self.layout.field_h * 0.45;
@@ -584,7 +588,7 @@ impl App {
                     );
                 }
                 GameEvent::GameOver => {
-                    self.audio.play_gameover();
+                    cues.push(Sfx::GameOver);
                     self.audio.stop_music();
                     self.screen = Screen::GameOver;
                     self.gameover_t = 0.0;
@@ -596,6 +600,8 @@ impl App {
                 }
             }
         }
+        // Launch all collected one-shots in priority order (fanfares first).
+        self.audio.play_cues(cues);
     }
 
     fn spawn_clear_particles(&mut self) {

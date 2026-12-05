@@ -110,7 +110,7 @@ impl Noise {
 
 /// Simple one-pole lowpass to soften harsh waveforms.
 ///
-/// Coefficient uses the bilinear-transform prewarping so the response hits
+/// The coefficient is exact digital -3 dB pole placement, so the response hits
 /// exactly -3 dB at `cutoff` (the naive RC form alpha = dt/(rc+dt) lands a
 /// bit low at high cutoffs relative to the sample rate).
 fn lowpass(input: &[f32], cutoff: f32, rate: u32) -> Vec<f32> {
@@ -273,8 +273,9 @@ fn normalize(buf: &mut [f32], peak: f32) {
     }
 }
 
-/// Linear release ramp: 1.0 until `rel_samples` remain, then fading to 0.
-/// Guarantees every buffer ends at silence so looped playback never clicks.
+/// Linear release ramp: 1.0 until `rel_samples` remain, then fading toward 0.
+/// Brings every buffer essentially to silence (the final sample is scaled by
+/// 1/rel_samples, not exactly 0) so looped playback never clicks.
 fn release_ramp(i: usize, n: usize, rel_samples: usize) -> f32 {
     let remaining = n.saturating_sub(i);
     if remaining >= rel_samples {
@@ -300,7 +301,11 @@ fn gen_move() -> Vec<i16> {
     for i in 0..n {
         let t = i as f32 / rate as f32;
         let env = (-60.0 * t).exp() * release_ramp(i, n, rel);
-        buf[i] += noise.next() * env * 0.25;
+        // 1.5 ms attack on the noise so the DAS blip's onset isn't an abrupt
+        // step (the 200 Hz thud starts at sin(0)=0, so only the noise needs
+        // this). This sound fires on every ARR repeat, so a soft onset matters.
+        let atk = (t / 0.0015).min(1.0);
+        buf[i] += noise.next() * env * atk * 0.25;
         buf[i] += (200.0 * t * 2.0 * std::f32::consts::PI).sin() * (-40.0 * t).exp() * 0.4;
     }
     normalize(&mut buf, 0.5);
@@ -407,7 +412,10 @@ fn gen_clear() -> Vec<i16> {
     let mut noise = Noise::new(44);
     for i in 0..n {
         let t = i as f32 / rate as f32;
-        buf[i] += noise.next() * (-20.0 * t).exp() * 0.06;
+        // 1.5 ms attack so the sparkle's onset isn't an abrupt step (the
+        // arpeggio notes already ramp in; only the noise needs this).
+        let atk = (t / 0.0015).min(1.0);
+        buf[i] += noise.next() * (-20.0 * t).exp() * atk * 0.06;
     }
     normalize(&mut buf, 0.6);
     to_i16(&buf)
