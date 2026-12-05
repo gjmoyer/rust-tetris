@@ -120,10 +120,15 @@ pub enum Sfx {
 }
 
 impl Sfx {
-    /// Launch priority, highest first. Primary feedback (fanfares, line-clear
-    /// chimes, the game-over sting) outranks the level-up chime, which outranks
-    /// impact thuds, which outrank incidental blips. Ties keep their original
-    /// (event) order because the sort is stable.
+    /// Launch priority, highest first. When several cues fire in the same frame
+    /// the limiter awards headroom in this order; ties keep their event order
+    /// because the sort is stable.
+    ///
+    /// 5 - celebrations: Tetris, TSpin, Clear, GameOver
+    /// 4 - LevelUp
+    /// 3 - impact / stinger: HardDrop, Combo
+    /// 2 - Lock, Hold
+    /// 1 - incidental blips: Move, Rotate, Pause, Select
     fn priority(self) -> u8 {
         match self {
             Sfx::Tetris | Sfx::TSpin | Sfx::Clear | Sfx::GameOver => 5,
