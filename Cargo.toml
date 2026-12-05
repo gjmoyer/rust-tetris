@@ -1,0 +1,19 @@
+[package]
+name = "rust-tetris"
+version = "1.0.0"
+edition = "2021"
+description = "A polished, commercial-grade Tetris game with neon graphics and procedural audio"
+authors = ["Greg"]
+license = "MIT"
+
+[dependencies]
+macroquad = { version = "0.4", features = ["audio"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+opt-level = 1
