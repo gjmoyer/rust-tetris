@@ -129,22 +129,28 @@ impl Fx {
         });
     }
 
-    pub fn update(&mut self, dt: f32) {
-        self.particles.retain_mut(|p| {
-            p.vy += p.gravity * dt;
-            p.x += p.vx * dt;
-            p.y += p.vy * dt;
-            p.life -= dt;
-            p.life > 0.0
-        });
-        self.popups.retain_mut(|p| {
-            p.y += p.vy * dt;
-            // Frame-rate independent exponential decay (matches the old
-            // 0.94-per-frame feel at 60 fps).
-            p.vy *= (-3.7 * dt).exp();
-            p.life -= dt;
-            p.life > 0.0
-        });
+    /// Advance effects by `dt`. When `frozen` is true (the game is paused),
+    /// particle and popup motion is held in place so the scene stays perfectly
+    /// still, but shake and flash still decay so no residual shake lingers
+    /// when play resumes.
+    pub fn update(&mut self, dt: f32, frozen: bool) {
+        if !frozen {
+            self.particles.retain_mut(|p| {
+                p.vy += p.gravity * dt;
+                p.x += p.vx * dt;
+                p.y += p.vy * dt;
+                p.life -= dt;
+                p.life > 0.0
+            });
+            self.popups.retain_mut(|p| {
+                p.y += p.vy * dt;
+                // Frame-rate independent exponential decay (matches the old
+                // 0.94-per-frame feel at 60 fps).
+                p.vy *= (-3.7 * dt).exp();
+                p.life -= dt;
+                p.life > 0.0
+            });
+        }
         // Exponential decay for shake and flash.
         self.shake *= (-9.0 * dt).exp();
         if self.shake < 0.05 {

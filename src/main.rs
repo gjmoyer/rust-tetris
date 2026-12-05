@@ -157,8 +157,15 @@ fn save_high_score(score: u64) {
     // in another process can never observe a partially written file.
     let tmp = dir.join("highscore.txt.tmp");
     let final_path = dir.join("highscore.txt");
-    if std::fs::write(&tmp, format!("{}", score)).is_ok() {
-        let _ = std::fs::rename(&tmp, &final_path);
+    let body = format!("{}", score);
+    if std::fs::write(&tmp, &body).is_ok() {
+        if std::fs::rename(&tmp, &final_path).is_err() {
+            // Rename failed (permissions, disk-full, or a transient OS
+            // error): fall back to a direct write so the score is not
+            // silently lost, then remove the orphaned temp file.
+            let _ = std::fs::write(&final_path, &body);
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }
 
@@ -203,7 +210,7 @@ impl App {
 
     fn update(&mut self, dt: f32) {
         self.layout = Layout::new(screen_width(), screen_height());
-        self.fx.update(dt);
+        self.fx.update(dt, self.game.state == GameState::Paused);
         self.audio.update(dt);
         self.move_sfx_cooldown = (self.move_sfx_cooldown - dt).max(0.0);
 
@@ -397,11 +404,16 @@ impl App {
         self.das.repeating = false;
         self.das.arr_accum = 0.0;
         if clearing {
-            self.pending = Some(if dir == -1 {
-                PendingAction::MoveLeft
-            } else {
-                PendingAction::MoveRight
-            });
+            // Buffer the move only if no action is already queued: a key
+            // release re-arming DAS must not clobber a deliberately buffered
+            // discrete action (e.g. a hard drop) during the clear window.
+            if self.pending.is_none() {
+                self.pending = Some(if dir == -1 {
+                    PendingAction::MoveLeft
+                } else {
+                    PendingAction::MoveRight
+                });
+            }
         } else if dir == -1 {
             self.game.move_left();
         } else {

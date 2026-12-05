@@ -989,9 +989,10 @@ mod tests {
     fn hard_drop_after_rotation_credits_tspin() {
         // Round-2 code review #3: the standard TSD execution is rotate + hard
         // drop, so hard_drop must NOT clear last_action_rotation. Same board
-        // as the gravity test: a T rotated in mid-air and hard-dropped into
-        // the pocket rests with three filled corners (a Mini T-spin, no line
-        // clear): 2*2 hard-drop points + 100 Mini = 104 at level 1.
+        // as the gravity test: a T grounded on a stub rotates (the kick
+        // lifts it off the ground) and hard-drops into the pocket, resting
+        // with three filled corners (a Mini T-spin, no line clear): 2*2
+        // hard-drop points + 100 Mini = 104 at level 1.
         let mut g = empty_game();
         g.level = 1;
         put(&mut g, 4, 17);
@@ -1004,7 +1005,7 @@ mod tests {
             x: 4,
             y: 15,
         });
-        assert!(g.rotate_cw()); // rot0 -> rot1 via kick (0,0) in mid-air
+        assert!(g.rotate_cw()); // rot0 -> rot1 via kick (0,0), lifting off the grounded rest
         assert!(g.last_action_rotation);
         g.hard_drop(); // falls 2 rows into the pocket and locks
         // The T's cells (rot1 at (4,17)) are merged into the board; T is

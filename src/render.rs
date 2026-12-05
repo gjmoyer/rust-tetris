@@ -213,8 +213,10 @@ fn draw_block_clearing(
         Color::new(1.0, 1.0, 1.0, fade),
         params.clone(),
     );
-    // White wash: grows as the animation progresses.
-    let wash = prog * 0.8;
+    // White wash: grows as the animation progresses, then tails back to 0 so
+    // the composite fades out smoothly instead of popping when the rows are
+    // removed on the final frame.
+    let wash = prog * 0.8 * (1.0 - prog).max(0.0).sqrt();
     if wash > 0.0 {
         draw_texture_ex(
             &tex.gem_silhouette,
@@ -224,7 +226,7 @@ fn draw_block_clearing(
             params.clone(),
         );
     }
-    // White flash: bright inset burst, strongest on the first frame.
+    // White flash: bright full-block burst, strongest on the first frame.
     if prog < 0.5 {
         let flash = 1.0 - prog * 2.0;
         draw_texture_ex(
@@ -643,7 +645,14 @@ fn panel_badge(
 
 pub fn draw_game(game: &Game, fx: &Fx, layout: &Layout, time: f32, tex: &Textures) {
     draw_background(tex, time);
-    let (ox, oy) = fx.shake_offset(time);
+    // Freeze the screen-shake offset while paused so the whole scene is
+    // perfectly still behind the PAUSED overlay. fx still decays shake in the
+    // background, so there is no residual shake when play resumes.
+    let (ox, oy) = if game.state == GameState::Paused {
+        (0.0, 0.0)
+    } else {
+        fx.shake_offset(time)
+    };
 
     draw_field_panel(tex, layout, ox, oy);
     draw_grid(tex, layout, ox, oy);
