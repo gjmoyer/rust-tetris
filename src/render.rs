@@ -19,21 +19,8 @@ use crate::game::{
 };
 use crate::pieces::PieceType;
 use crate::textures::{Textures, GEM, GLOW};
-
-/// Neon palette, indexed by PieceType::color_index().
-pub const PIECE_COLORS: [Color; 7] = [
-    Color::new(0.10, 0.95, 1.00, 1.0), // I  cyan
-    Color::new(1.00, 0.85, 0.15, 1.0), // O  yellow
-    Color::new(0.72, 0.35, 1.00, 1.0), // T  purple
-    Color::new(0.20, 0.95, 0.45, 1.0), // S  green
-    Color::new(1.00, 0.25, 0.35, 1.0), // Z  red
-    Color::new(0.30, 0.50, 1.00, 1.0), // J  blue
-    Color::new(1.00, 0.60, 0.15, 1.0), // L  orange
-];
-
-pub fn piece_color(kind: PieceType) -> Color {
-    PIECE_COLORS[kind.color_index()]
-}
+use crate::theme::PIECE_COLORS;
+use crate::title_art::TitleArt;
 
 // ---------------------------------------------------------------------------
 // Layout
@@ -106,17 +93,28 @@ fn draw_text_c(text: &str, cx: f32, baseline_y: f32, size: f32, color: Color) {
     draw_text(text, cx - w / 2.0, baseline_y, size, color);
 }
 
-/// Draw centered text, shrinking the font until it fits `max_w`. Used for the
-/// score readout, which can outgrow the panel at high scores.
-fn draw_text_fit(text: &str, cx: f32, baseline_y: f32, max_size: f32, max_w: f32, color: Color) {
+/// Largest font size at or below `max_size` whose text fits `max_w`.
+fn fit_text_size(text: &str, max_size: f32, max_w: f32) -> f32 {
     // Floor guard: a non-positive or NaN max_size would otherwise reach the
     // u16 font-size cast as 0.
     let mut size = max_size.clamp(1.0, 65535.0);
     while size > 6.0 && text_width(text, size) > max_w {
         size *= 0.9;
     }
+    size
+}
+
+/// Draw centered text, shrinking the font until it fits `max_w`. Used for the
+/// score readout, which can outgrow the panel at high scores.
+fn draw_text_fit(text: &str, cx: f32, baseline_y: f32, max_size: f32, max_w: f32, color: Color) {
+    let size = fit_text_size(text, max_size, max_w);
     draw_text_c(text, cx, baseline_y, size, color);
 }
+
+/// Cap for the outline grid half-width in pixels. The title's outline
+/// thickness is derived from the window height, and the square grid is
+/// O(thickness^2) draws; without a cap, 4K is ~9,000 text draws per frame.
+const MAX_OUTLINE_STEPS: i32 = 8;
 
 /// Outline-only pass: the text drawn as a grid of offset copies.
 fn draw_text_outline_only(
@@ -127,11 +125,17 @@ fn draw_text_outline_only(
     outline: Color,
     thickness: f32,
 ) {
-    let steps = thickness.ceil() as i32;
+    let steps = (thickness.ceil() as i32).min(MAX_OUTLINE_STEPS);
+    if steps <= 0 {
+        return;
+    }
+    // Measure once instead of once per outline copy: the title's outline can
+    // otherwise call measure_text hundreds of times per letter per frame.
+    let x = cx - text_width(text, size) / 2.0;
     for i in -steps..=steps {
         for j in -steps..=steps {
             if i != 0 || j != 0 {
-                draw_text_c(text, cx + i as f32, baseline_y + j as f32, size, outline);
+                draw_text(text, x + i as f32, baseline_y + j as f32, size, outline);
             }
         }
     }
@@ -190,14 +194,7 @@ fn draw_block(tex: &Textures, x: f32, y: f32, size: f32, color_idx: usize, glow:
 /// The wash/flash layers are the white gem silhouette blended OVER the gem:
 /// draw_texture_ex tint is multiplicative and can never brighten, so the
 /// brightening has to be an over-blend of a genuinely white texture.
-fn draw_block_clearing(
-    tex: &Textures,
-    x: f32,
-    y: f32,
-    size: f32,
-    color_idx: usize,
-    prog: f32,
-) {
+fn draw_block_clearing(tex: &Textures, x: f32, y: f32, size: f32, color_idx: usize, prog: f32) {
     let fade = (1.0 - prog) * (1.0 - prog);
     let s = size * (1.0 - prog * 0.5);
     let inset = (size - s) * 0.5;
@@ -275,14 +272,7 @@ fn draw_ghost(tex: &Textures, gp: &Piece, layout: &Layout, ox: f32, oy: f32) {
 }
 
 /// Draw a piece centered in a box of the given size (for HOLD / NEXT previews).
-fn draw_piece_preview(
-    tex: &Textures,
-    kind: PieceType,
-    cx: f32,
-    cy: f32,
-    box_size: f32,
-    dim: bool,
-) {
+fn draw_piece_preview(tex: &Textures, kind: PieceType, cx: f32, cy: f32, box_size: f32, dim: bool) {
     let cells = kind.cells(0);
     // bounding box of the piece
     let mut min_x = i32::MAX;
@@ -340,37 +330,103 @@ pub fn draw_background(tex: &Textures, time: f32) {
 
     // drifting dust
     for i in 0..70 {
-        let h1 = (i as f32 * 12.9898).sin() * 43758.5453;
-        let h2 = (i as f32 * 78.233).sin() * 12345.6789;
+        let h1 = (i as f32 * 12.9898).sin() * 43_758.547;
+        let h2 = (i as f32 * 78.233).sin() * 12_345.679;
         let fx = h1.fract().abs();
         let fy = h2.fract().abs();
         let speed = 8.0 + fx * 22.0;
         let y = sh - ((time * speed + fy * sh * 3.0) % (sh + 20.0)) + 10.0;
-        let x = fx * sw + (time * 0.4 + fy * 6.28).sin() * 14.0;
+        let x = fx * sw + (time * 0.4 + fy * std::f32::consts::TAU).sin() * 14.0;
         let a = 0.05 + fy * 0.12;
         let r = 1.0 + fx * 2.2;
         draw_circle(x, y, r, Color::new(0.55, 0.75, 1.0, a));
     }
 }
 
+/// Field panel fill and border are opaque so a 9-slice can be drawn without
+/// translucent seams where the pieces meet. The values approximate the old
+/// 0.82-alpha fill and 0.5-alpha border composited over the dark background.
+const FIELD_FILL: Color = Color::new(0.01, 0.015, 0.045, 1.0);
+const FIELD_BORDER: Color = Color::new(0.18, 0.28, 0.52, 1.0);
+/// Middle section of the 9-slice texture. The edges/corners are at least as
+/// large as the panel radius plus border, so the middle is a solid fill.
+const FIELD_PANEL_MIDDLE: f32 = 40.0;
+
+fn draw_panel_part(tex: &Texture2D, src: Rect, dst: Rect) {
+    draw_texture_ex(
+        tex,
+        dst.x,
+        dst.y,
+        WHITE,
+        DrawTextureParams {
+            dest_size: Some(vec2(dst.w, dst.h)),
+            source: Some(src),
+            ..Default::default()
+        },
+    );
+}
+
+fn draw_nine_slice(tex: &Texture2D, x: f32, y: f32, w: f32, h: f32, edge: f32) {
+    let tw = tex.width();
+    let th = tex.height();
+    let mw = tw - edge * 2.0;
+    let mh = th - edge * 2.0;
+    // Tiny windows cannot fit two corners; fall back to a stretched blit.
+    if mw <= 0.0 || mh <= 0.0 || w <= edge * 2.0 || h <= edge * 2.0 {
+        draw_texture_ex(
+            tex,
+            x,
+            y,
+            WHITE,
+            DrawTextureParams {
+                dest_size: Some(vec2(w.max(1.0), h.max(1.0))),
+                ..Default::default()
+            },
+        );
+        return;
+    }
+    let dw = w - edge * 2.0;
+    let dh = h - edge * 2.0;
+
+    let part = |sx, sy, sw, sh, dx, dy, dw, dh| {
+        draw_panel_part(tex, Rect::new(sx, sy, sw, sh), Rect::new(dx, dy, dw, dh));
+    };
+    part(edge, edge, mw, mh, x + edge, y + edge, dw, dh);
+    part(0.0, 0.0, edge, edge, x, y, edge, edge);
+    part(edge, 0.0, mw, edge, x + edge, y, dw, edge);
+    part(tw - edge, 0.0, edge, edge, x + w - edge, y, edge, edge);
+    part(0.0, edge, edge, mh, x, y + edge, edge, dh);
+    part(tw - edge, edge, edge, mh, x + w - edge, y + edge, edge, dh);
+    part(0.0, th - edge, edge, edge, x, y + h - edge, edge, edge);
+    part(edge, th - edge, mw, edge, x + edge, y + h - edge, dw, edge);
+    part(
+        tw - edge,
+        th - edge,
+        edge,
+        edge,
+        x + w - edge,
+        y + h - edge,
+        edge,
+        edge,
+    );
+}
+
 fn draw_field_panel(tex: &Textures, layout: &Layout, ox: f32, oy: f32) {
     let pad = layout.cell * 0.25;
-    // Fill and neon border are baked into one texture, so the border follows
-    // the rounded corners exactly.
-    let t = tex.panel(
-        layout.field_w + pad * 2.0,
-        layout.field_h + pad * 2.0,
-        pad,
-        Color::new(0.01, 0.015, 0.045, 0.82),
-        Color::new(0.35, 0.55, 1.0, 0.5),
-        2.0,
-    );
-    draw_texture_ex(
+    // Match the old corner radius (the panel was inset by `pad`). The texture
+    // is tiny and cached per radius, so resizing no longer generates a
+    // field-sized panel texture.
+    let radius = pad.clamp(6.0, 24.0);
+    let edge = (radius + 4.0).ceil();
+    let tex_size = (edge * 2.0 + FIELD_PANEL_MIDDLE).ceil();
+    let t = tex.panel(tex_size, tex_size, radius, FIELD_FILL, FIELD_BORDER, 2.0);
+    draw_nine_slice(
         &t,
         layout.field_x - pad + ox,
         layout.field_y - pad + oy,
-        WHITE,
-        DrawTextureParams::default(),
+        layout.field_w + pad * 2.0,
+        layout.field_h + pad * 2.0,
+        edge,
     );
 }
 
@@ -470,7 +526,14 @@ fn draw_side_panels(tex: &Textures, game: &Game, layout: &Layout, time: f32) {
         Color::new(0.7, 0.8, 1.0, 0.9),
     );
     if let Some(kind) = game.hold {
-        draw_piece_preview(tex, kind, lx + pw / 2.0, fy + hold_h * 0.58, pw * 0.8, game.hold_used);
+        draw_piece_preview(
+            tex,
+            kind,
+            lx + pw / 2.0,
+            fy + hold_h * 0.58,
+            pw * 0.8,
+            game.hold_used,
+        );
     }
 
     // controls list
@@ -490,7 +553,13 @@ fn draw_side_panels(tex: &Textures, game: &Game, layout: &Layout, time: f32) {
     let key_size = pw * 0.13;
     let label_size = pw * 0.13;
     for (key, label) in controls.iter() {
-        draw_text(key, lx + pw * 0.08, yy, key_size, Color::new(0.5, 0.9, 1.0, 0.9));
+        draw_text(
+            key,
+            lx + pw * 0.08,
+            yy,
+            key_size,
+            Color::new(0.5, 0.9, 1.0, 0.9),
+        );
         draw_text(
             label,
             lx + pw * 0.08,
@@ -535,7 +604,13 @@ fn draw_side_panels(tex: &Textures, game: &Game, layout: &Layout, time: f32) {
     let mut syy = sy;
     let row = pw * 0.62;
 
-    draw_text_c("SCORE", rx + pw / 2.0, syy, stat_size, Color::new(0.6, 0.7, 0.9, 0.8));
+    draw_text_c(
+        "SCORE",
+        rx + pw / 2.0,
+        syy,
+        stat_size,
+        Color::new(0.6, 0.7, 0.9, 0.8),
+    );
     syy += row * 0.42;
     draw_text_fit(
         &format!("{}", game.score),
@@ -548,8 +623,20 @@ fn draw_side_panels(tex: &Textures, game: &Game, layout: &Layout, time: f32) {
     syy += row;
 
     // level / lines side by side
-    draw_text_c("LEVEL", rx + pw * 0.28, syy, stat_size, Color::new(0.6, 0.7, 0.9, 0.8));
-    draw_text_c("LINES", rx + pw * 0.75, syy, stat_size, Color::new(0.6, 0.7, 0.9, 0.8));
+    draw_text_c(
+        "LEVEL",
+        rx + pw * 0.28,
+        syy,
+        stat_size,
+        Color::new(0.6, 0.7, 0.9, 0.8),
+    );
+    draw_text_c(
+        "LINES",
+        rx + pw * 0.75,
+        syy,
+        stat_size,
+        Color::new(0.6, 0.7, 0.9, 0.8),
+    );
     syy += row * 0.42;
     draw_text_c(
         &format!("{}", game.level),
@@ -570,7 +657,13 @@ fn draw_side_panels(tex: &Textures, game: &Game, layout: &Layout, time: f32) {
     // time
     let mins = (game.elapsed / 60.0) as u32;
     let secs = (game.elapsed % 60.0) as u32;
-    draw_text_c("TIME", rx + pw / 2.0, syy, stat_size, Color::new(0.6, 0.7, 0.9, 0.8));
+    draw_text_c(
+        "TIME",
+        rx + pw / 2.0,
+        syy,
+        stat_size,
+        Color::new(0.6, 0.7, 0.9, 0.8),
+    );
     syy += row * 0.42;
     draw_text_c(
         &format!("{:02}:{:02}", mins, secs),
@@ -599,7 +692,14 @@ fn draw_side_panels(tex: &Textures, game: &Game, layout: &Layout, time: f32) {
         };
         let badge_size = pw * 0.13;
         let bw = text_width(b, badge_size) + pw * 0.16;
-        panel_badge(tex, bx - bw / 2.0, syy, bw, pw * 0.3, b, col, badge_size, pulse);
+        panel_badge(
+            tex,
+            Rect::new(bx - bw / 2.0, syy, bw, pw * 0.3),
+            b,
+            col,
+            badge_size,
+            pulse,
+        );
         bx += bw + pw * 0.1;
         if bx > rx + pw {
             bx = rx + pw * 0.5;
@@ -608,35 +708,31 @@ fn draw_side_panels(tex: &Textures, game: &Game, layout: &Layout, time: f32) {
     }
 }
 
-fn panel_badge(
-    tex: &Textures,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    text: &str,
-    color: Color,
-    size: f32,
-    pulse: f32,
-) {
+fn panel_badge(tex: &Textures, rect: Rect, text: &str, color: Color, size: f32, pulse: f32) {
     // Border is baked at full alpha and pulsed via the draw tint, so the
     // texture cache key stays stable across frames.
     let t = tex.panel(
-        w,
-        h,
-        h * 0.5,
+        rect.w,
+        rect.h,
+        rect.h * 0.5,
         Color::new(0.02, 0.03, 0.08, 0.8),
         Color::new(color.r, color.g, color.b, 0.75),
         1.5,
     );
     draw_texture_ex(
         &t,
-        x,
-        y,
+        rect.x,
+        rect.y,
         Color::new(1.0, 1.0, 1.0, pulse),
         DrawTextureParams::default(),
     );
-    draw_text_c(text, x + w / 2.0, y + h * 0.68, size, color);
+    draw_text_c(
+        text,
+        rect.x + rect.w / 2.0,
+        rect.y + rect.h * 0.68,
+        size,
+        color,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -645,8 +741,8 @@ fn panel_badge(
 
 pub fn draw_game(game: &Game, fx: &Fx, layout: &Layout, time: f32, tex: &Textures) {
     draw_background(tex, time);
-    // Freeze the screen-shake offset while paused so the whole scene is
-    // perfectly still behind the PAUSED overlay. fx still decays shake in the
+    // Freeze the screen-shake offset while paused so the playfield stays
+    // stable behind the PAUSED overlay. fx still decays shake in the
     // background, so there is no residual shake when play resumes.
     let (ox, oy) = if game.state == GameState::Paused {
         (0.0, 0.0)
@@ -707,7 +803,7 @@ pub fn draw_game(game: &Game, fx: &Fx, layout: &Layout, time: f32, tex: &Texture
 // Title screen
 // ---------------------------------------------------------------------------
 
-pub fn draw_title(time: f32, high_score: u64, tex: &Textures) {
+pub fn draw_title(time: f32, high_score: u64, tex: &Textures, art: &TitleArt) {
     draw_background(tex, time);
     let sw = screen_width();
     let sh = screen_height();
@@ -719,57 +815,58 @@ pub fn draw_title(time: f32, high_score: u64, tex: &Textures) {
     // letter's fill. Drawing outline-then-fill per letter (the naive way)
     // lets a later letter's outline smudge the previous letter's fill.
     let logo = "TETRIS";
-    let size = sh * 0.14;
+    // Keep the logo inside narrow/tall windows as well as ultrawide ones.
+    let size = fit_text_size(logo, sh * 0.14, sw * 0.90);
     let total_w = text_width(logo, size);
-    let mut letters: Vec<(String, f32, f32)> = Vec::new();
+    let mut letters: Vec<f32> = Vec::new();
     let mut x = cx - total_w / 2.0;
     for ch in logo.chars() {
-        let ch_str = ch.to_string();
-        let ch_w = text_width(&ch_str, size);
-        letters.push((ch_str, x, ch_w));
-        x += ch_w;
+        letters.push(x);
+        x += text_width(&ch.to_string(), size);
     }
+    debug_assert_eq!(art.len(), letters.len(), "title art/glyph mismatch");
     let outline = Color::new(0.02, 0.02, 0.06, 0.9);
-    let thickness = size * 0.06;
-    // Pass 1: outlines.
-    for (i, (ch_str, x, ch_w)) in letters.iter().enumerate() {
+    // The per-letter logo art is baked; only the wave and color vary per
+    // frame. Two passes keep a later letter's outline from smudging an
+    // earlier letter's fill.
+    for (i, &x) in letters.iter().enumerate() {
         let wave = (time * 2.0 + i as f32 * 0.6).sin() * sh * 0.012;
-        let y = sh * 0.30 + wave;
-        draw_text_outline_only(ch_str, x + ch_w / 2.0, y, size, outline, thickness);
+        art.draw_outline(i, x, sh * 0.30, wave, size, outline);
     }
-    // Pass 2: fills.
-    for (i, (ch_str, x, ch_w)) in letters.iter().enumerate() {
+    for (i, &x) in letters.iter().enumerate() {
         let color = PIECE_COLORS[i % 7];
         let wave = (time * 2.0 + i as f32 * 0.6).sin() * sh * 0.012;
-        let y = sh * 0.30 + wave;
-        draw_text_c(ch_str, x + ch_w / 2.0, y, size, color);
+        art.draw_fill(i, x, sh * 0.30, wave, size, color);
     }
 
     // subtitle
-    draw_text_c(
+    draw_text_fit(
         "RUST  EDITION",
         cx,
         sh * 0.40,
         sh * 0.030,
+        sw * 0.90,
         Color::new(0.6, 0.8, 1.0, 0.9),
     );
 
     // prompt (pulsing; absolute-value sine so it never goes fully dark)
     let pulse = 0.6 + 0.4 * (time * 2.5).sin().abs();
-    draw_text_c(
-        "PRESS  ENTER  TO  START",
+    draw_text_fit(
+        "PRESS  ENTER  OR  SPACE  TO  START",
         cx,
         sh * 0.58,
         sh * 0.035,
+        sw * 0.90,
         Color::new(1.0, 1.0, 1.0, pulse),
     );
 
     if high_score > 0 {
-        draw_text_c(
+        draw_text_fit(
             &format!("HIGH SCORE  {}", high_score),
             cx,
             sh * 0.66,
             sh * 0.026,
+            sw * 0.90,
             Color::new(1.0, 0.85, 0.3, 0.9),
         );
     }
@@ -777,11 +874,12 @@ pub fn draw_title(time: f32, high_score: u64, tex: &Textures) {
     // controls footer
     let footer =
         "LEFT/RIGHT Move    UP/X Rotate    Z Rotate CCW    SPACE Hard Drop    C Hold    P Pause    M Mute";
-    draw_text_c(
+    draw_text_fit(
         footer,
         cx,
         sh * 0.90,
         sh * 0.020,
+        sw * 0.95,
         Color::new(0.6, 0.7, 0.9, 0.6),
     );
 }
@@ -796,20 +894,22 @@ pub fn draw_pause_overlay(fade: f32) {
     let sw = screen_width();
     let sh = screen_height();
     draw_rectangle(0.0, 0.0, sw, sh, Color::new(0.0, 0.0, 0.05, 0.6 * fade));
+    let title_size = fit_text_size("PAUSED", sh * 0.09, sw * 0.90);
     draw_text_outline(
         "PAUSED",
         sw / 2.0,
         sh * 0.46,
-        sh * 0.09,
+        title_size,
         Color::new(1.0, 1.0, 1.0, fade),
         Color::new(0.1, 0.2, 0.5, 0.9 * fade),
         3.0,
     );
-    draw_text_c(
+    draw_text_fit(
         "Press P or ESC to resume",
         sw / 2.0,
         sh * 0.56,
         sh * 0.028,
+        sw * 0.90,
         Color::new(0.8, 0.85, 1.0, 0.8 * fade),
     );
 }
@@ -826,19 +926,14 @@ pub fn draw_gameover_overlay(
     let reveal = reveal.clamp(0.0, 1.0);
     let sw = screen_width();
     let sh = screen_height();
-    draw_rectangle(
-        0.0,
-        0.0,
-        sw,
-        sh,
-        Color::new(0.02, 0.0, 0.05, 0.72 * reveal),
-    );
+    draw_rectangle(0.0, 0.0, sw, sh, Color::new(0.02, 0.0, 0.05, 0.72 * reveal));
 
+    let title_size = fit_text_size("GAME  OVER", sh * 0.10, sw * 0.90);
     draw_text_outline(
         "GAME  OVER",
         sw / 2.0,
         sh * 0.34,
-        sh * 0.10,
+        title_size,
         Color::new(1.0, 0.3, 0.35, reveal),
         Color::new(0.2, 0.0, 0.05, 0.9 * reveal),
         3.0,
@@ -846,11 +941,12 @@ pub fn draw_gameover_overlay(
 
     if is_new_record {
         let pulse = (0.7 + 0.3 * (time * 5.0).sin()) * reveal;
-        draw_text_c(
+        draw_text_fit(
             "* NEW HIGH SCORE *",
             sw / 2.0,
             sh * 0.44,
             sh * 0.035,
+            sw * 0.90,
             Color::new(1.0, 0.85, 0.2, pulse),
         );
     }
@@ -881,11 +977,12 @@ pub fn draw_gameover_overlay(
         y += sh * 0.045;
     }
 
-    draw_text_c(
-        "Press R to play again  -  ESC for menu",
+    draw_text_fit(
+        "Press R or Enter to play again  -  ESC for menu",
         sw / 2.0,
         sh * 0.80,
         sh * 0.026,
+        sw * 0.90,
         Color::new(0.8, 0.85, 1.0, 0.85 * reveal),
     );
 }

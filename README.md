@@ -22,8 +22,8 @@ graphics and fully procedural audio. Built on
 - Screen shake, line-clear animations, and level-up feedback
 - All audio is synthesized at build time — 13 sound effects plus a
   ~30-second looping music track, embedded straight into the binary
-- A peak limiter with priority-sorted cue launching, so simultaneous
-  events never clip
+- A launch-time bus limiter with priority-sorted cue launching, so a
+  celebration fanfare is never starved by an impact in the same frame
 
 ## Controls
 
@@ -41,24 +41,49 @@ graphics and fully procedural audio. Built on
 
 ## Building & running
 
-Requires a stable Rust toolchain.
+Requires Rust 1.78 or newer. macOS and Windows need no extra packages;
+on Debian/Ubuntu install the audio and display development libraries
+first:
 
 ```sh
+sudo apt-get install -y libasound2-dev libx11-dev libxi-dev \
+  libgl1-mesa-dev libxkbcommon-dev
 cargo run --release
 ```
 
 The optimized binary lands at `target/release/rust-tetris`.
+
+## Development
+
+The project has 52 unit tests, including a deterministic randomized
+state-consistency test:
+
+```sh
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+```
+
+The generated WAVs are checked into `assets/` so they stay inspectable and
+in sync with `build.rs`; the build script only rewrites a file when its
+contents actually change.
 
 ## How it works
 
 The game is split into a pure simulation and a presentation layer:
 
 - `game.rs` — a deterministic simulation that emits `GameEvent`s. It has no
-  rendering or audio dependencies and is fully unit-tested (35 tests).
+  rendering or audio dependencies and is fully unit-tested (30 tests).
 - `pieces.rs`, `rng.rs` — the piece set and the seedable PRNG.
+- `das.rs` — a pure, unit-tested delayed-auto-shift state machine.
+- `theme.rs` — the shared neon palette, kept out of the renderer so texture
+  generation does not depend on it.
 - `main.rs`, `render.rs`, `fx.rs`, `textures.rs` — consume the events and
   draw the neon presentation.
-- `audio.rs` — plays the embedded sounds through a peak limiter.
+- `title_art.rs` — bakes the animated logo into small per-letter textures so
+  the title screen costs a handful of blits instead of thousands of text
+  draws.
+- `audio.rs` — plays the embedded sounds through the limiter.
 - `build.rs` — synthesizes every WAV at compile time and embeds it with
   `include_bytes!`, so there are no runtime asset dependencies.
 

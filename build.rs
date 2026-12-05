@@ -5,6 +5,11 @@
 // audio.rs embeds the generated files with include_bytes!, so the shipped
 // binary carries the full soundtrack and needs no side files.
 
+// The synthesis formulas deliberately index scratch buffers and pass an
+// envelope's parameters explicitly; iterators and a parameter struct would
+// obscure the DSP more than they help.
+#![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+
 use std::io::Write;
 
 const SFX_RATE: u32 = 44100;
@@ -220,6 +225,7 @@ fn snare(buf: &mut [f32], rate: u32, start: f32, amp: f32, noise: &mut Noise) {
     let start_i = (start * rate as f32).max(0.0) as usize;
     let end_i = ((start + dur) * rate as f32).min(buf.len() as f32) as usize;
     let rel = (0.008 * rate as f32) as usize; // 8 ms release
+
     // The body sweeps 220 -> 180 Hz; integrate the frequency into a phase
     // instead of multiplying f(t) * t, which produces a chirp at the wrong
     // pitch (the old code's phase bug).
@@ -399,8 +405,28 @@ fn gen_hold() -> Vec<i16> {
     let n = (0.10 * rate as f32) as usize;
     let mut buf = vec![0.0; n];
     // two-tone chime
-    note(&mut buf, rate, 0.0, 0.05, 660.0, 0.4, Wave::Sine, 0.002, 0.02);
-    note(&mut buf, rate, 0.045, 0.05, 990.0, 0.4, Wave::Sine, 0.002, 0.03);
+    note(
+        &mut buf,
+        rate,
+        0.0,
+        0.05,
+        660.0,
+        0.4,
+        Wave::Sine,
+        0.002,
+        0.02,
+    );
+    note(
+        &mut buf,
+        rate,
+        0.045,
+        0.05,
+        990.0,
+        0.4,
+        Wave::Sine,
+        0.002,
+        0.03,
+    );
     normalize(&mut buf, 0.5);
     to_i16(&buf)
 }
@@ -507,8 +533,28 @@ fn gen_combo() -> Vec<i16> {
     let rate = SFX_RATE;
     let n = (0.11 * rate as f32) as usize;
     let mut buf = vec![0.0; n];
-    note(&mut buf, rate, 0.0, 0.09, 880.0, 0.4, Wave::Sine, 0.002, 0.04);
-    note(&mut buf, rate, 0.0, 0.09, 1320.0, 0.15, Wave::Sine, 0.002, 0.04);
+    note(
+        &mut buf,
+        rate,
+        0.0,
+        0.09,
+        880.0,
+        0.4,
+        Wave::Sine,
+        0.002,
+        0.04,
+    );
+    note(
+        &mut buf,
+        rate,
+        0.0,
+        0.09,
+        1320.0,
+        0.15,
+        Wave::Sine,
+        0.002,
+        0.04,
+    );
     normalize(&mut buf, 0.5);
     to_i16(&buf)
 }
@@ -565,7 +611,17 @@ fn gen_pause() -> Vec<i16> {
     let rate = SFX_RATE;
     let n = (0.08 * rate as f32) as usize;
     let mut buf = vec![0.0; n];
-    note(&mut buf, rate, 0.0, 0.06, 440.0, 0.35, Wave::Sine, 0.002, 0.03);
+    note(
+        &mut buf,
+        rate,
+        0.0,
+        0.06,
+        440.0,
+        0.35,
+        Wave::Sine,
+        0.002,
+        0.03,
+    );
     normalize(&mut buf, 0.4);
     to_i16(&buf)
 }
@@ -574,7 +630,17 @@ fn gen_select() -> Vec<i16> {
     let rate = SFX_RATE;
     let n = (0.06 * rate as f32) as usize;
     let mut buf = vec![0.0; n];
-    note(&mut buf, rate, 0.0, 0.05, 700.0, 0.4, Wave::Square, 0.001, 0.02);
+    note(
+        &mut buf,
+        rate,
+        0.0,
+        0.05,
+        700.0,
+        0.4,
+        Wave::Square,
+        0.001,
+        0.02,
+    );
     // Same 4.5 kHz tame as the tetris fanfare: this blip fires constantly on
     // menus, so it must never be piercing.
     let mut lp = lowpass(&buf, 4500.0, rate);
@@ -632,7 +698,17 @@ fn gen_music() -> Vec<i16> {
         for b in 0..beats_per_bar * 2 {
             let t = (bar as f32 * beats_per_bar as f32 + b as f32 * 0.5) * beat;
             let f = midi_to_freq(root);
-            note(&mut buf, rate, t, beat * 0.45, f, 0.30, Wave::Square, 0.002, 0.03);
+            note(
+                &mut buf,
+                rate,
+                t,
+                beat * 0.45,
+                f,
+                0.30,
+                Wave::Square,
+                0.002,
+                0.03,
+            );
         }
     }
 
@@ -645,7 +721,17 @@ fn gen_music() -> Vec<i16> {
             let t = (bar as f32 * beats_per_bar as f32 + s as f32 * 0.25) * beat;
             let idx = seq[s % seq.len()];
             let f = midi_to_freq(chord[idx]);
-            note(&mut buf, rate, t, beat * 0.22, f, 0.10, Wave::Saw, 0.001, 0.02);
+            note(
+                &mut buf,
+                rate,
+                t,
+                beat * 0.22,
+                f,
+                0.10,
+                Wave::Saw,
+                0.001,
+                0.02,
+            );
         }
     }
 
@@ -710,8 +796,28 @@ fn gen_music() -> Vec<i16> {
         let t = sb * beat;
         let f = midi_to_freq(m);
         // lead: sine with a touch of vibrato + soft octave shimmer
-        note(&mut buf, rate, t, db * beat * 0.9, f, 0.22, Wave::Sine, 0.008, 0.06);
-        note(&mut buf, rate, t, db * beat * 0.9, f * 2.0, 0.05, Wave::Sine, 0.008, 0.06);
+        note(
+            &mut buf,
+            rate,
+            t,
+            db * beat * 0.9,
+            f,
+            0.22,
+            Wave::Sine,
+            0.008,
+            0.06,
+        );
+        note(
+            &mut buf,
+            rate,
+            t,
+            db * beat * 0.9,
+            f * 2.0,
+            0.05,
+            Wave::Sine,
+            0.008,
+            0.06,
+        );
     }
 
     // Gentle lowpass to glue the mix, then normalize.

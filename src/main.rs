@@ -4,23 +4,26 @@
 // (textures.rs).
 
 mod audio;
+mod das;
 mod fx;
 mod game;
 mod pieces;
 mod render;
 mod rng;
 mod textures;
+mod theme;
+mod title_art;
 
 use audio::{Audio, Sfx};
+use das::{DasInput, DasState};
 use fx::Fx;
 use game::{Game, GameEvent, GameState, TSpinKind, BOARD_W};
 use macroquad::prelude::*;
-use render::{Layout, PIECE_COLORS};
+use render::Layout;
 use textures::Textures;
+use theme::{piece_color, PIECE_COLORS};
+use title_art::TitleArt;
 
-// Delayed Auto Shift (horizontal repeat) tuning.
-const DAS: f32 = 0.150;
-const ARR: f32 = 0.033;
 /// Seconds for the game-over overlay to fade in.
 const GAMEOVER_REVEAL_TIME: f32 = 0.6;
 /// Minimum spacing between move blips, so ARR repeats don't machine-gun.
@@ -45,35 +48,12 @@ enum PendingAction {
     MoveRight,
 }
 
-struct DasState {
-    direction: i32, // -1 left, +1 right, 0 none
-    timer: f32,
-    repeating: bool,
-    arr_accum: f32,
-}
-
-impl DasState {
-    fn new() -> Self {
-        DasState {
-            direction: 0,
-            timer: 0.0,
-            repeating: false,
-            arr_accum: 0.0,
-        }
-    }
-    fn reset(&mut self) {
-        self.direction = 0;
-        self.timer = 0.0;
-        self.repeating = false;
-        self.arr_accum = 0.0;
-    }
-}
-
 struct App {
     game: Game,
     audio: Audio,
     fx: Fx,
     tex: Textures,
+    title_art: TitleArt,
     screen: Screen,
     high_score: u64,
     is_new_record: bool,
@@ -114,14 +94,14 @@ fn highscore_dir() -> std::path::PathBuf {
         p.push("Library");
         p.push("Application Support");
         p.push("Tetris");
-        return p;
+        p
     }
     #[cfg(target_os = "windows")]
     {
         let base = std::env::var_os("APPDATA")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
-        return base.join("Tetris");
+            .unwrap_or_else(home_dir);
+        base.join("Tetris")
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -133,11 +113,11 @@ fn highscore_dir() -> std::path::PathBuf {
                 h.push("share");
                 h
             });
-        return base.join("Tetris");
+        base.join("Tetris")
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", unix)))]
     {
-        return std::path::PathBuf::from(".");
+        std::path::PathBuf::from(".")
     }
 }
 
@@ -158,14 +138,12 @@ fn save_high_score(score: u64) {
     let tmp = dir.join("highscore.txt.tmp");
     let final_path = dir.join("highscore.txt");
     let body = format!("{}", score);
-    if std::fs::write(&tmp, &body).is_ok() {
-        if std::fs::rename(&tmp, &final_path).is_err() {
-            // Rename failed (permissions, disk-full, or a transient OS
-            // error): fall back to a direct write so the score is not
-            // silently lost, then remove the orphaned temp file.
-            let _ = std::fs::write(&final_path, &body);
-            let _ = std::fs::remove_file(&tmp);
-        }
+    if std::fs::write(&tmp, &body).is_ok() && std::fs::rename(&tmp, &final_path).is_err() {
+        // Rename failed (permissions, disk-full, or a transient OS error):
+        // fall back to a direct write so the score is not silently lost, then
+        // remove the orphaned temp file.
+        let _ = std::fs::write(&final_path, &body);
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -175,8 +153,9 @@ impl App {
         App {
             game: Game::new(seed),
             audio: Audio::new().await,
-            fx: Fx::new(),
+            fx: Fx::new(seed),
             tex: Textures::generate(),
+            title_art: TitleArt::bake("TETRIS"),
             screen: Screen::Title,
             high_score: load_high_score(),
             is_new_record: false,
@@ -194,7 +173,7 @@ impl App {
     fn start_game(&mut self) {
         self.seed = fresh_seed();
         self.game = Game::new(self.seed);
-        self.fx = Fx::new();
+        self.fx = Fx::new(self.seed);
         self.das.reset();
         self.is_new_record = false;
         self.pending = None;
@@ -275,6 +254,10 @@ impl App {
 
         // Discrete actions. During the clear animation there is no live
         // piece, so buffer the last press and apply it when play resumes.
+        let hard_drop_pressed = is_key_pressed(KeyCode::Space);
+        let hold_pressed = is_key_pressed(KeyCode::C)
+            || is_key_pressed(KeyCode::LeftShift)
+            || is_key_pressed(KeyCode::RightShift);
         let clearing = self.game.state == GameState::Clearing;
         if !clearing {
             if is_key_pressed(KeyCode::Up) || is_key_pressed(KeyCode::X) {
@@ -283,13 +266,13 @@ impl App {
             if is_key_pressed(KeyCode::Z) {
                 self.game.rotate_ccw();
             }
-            if is_key_pressed(KeyCode::Space) {
+            if hard_drop_pressed {
                 self.game.hard_drop();
             }
-            if is_key_pressed(KeyCode::C)
-                || is_key_pressed(KeyCode::LeftShift)
-                || is_key_pressed(KeyCode::RightShift)
-            {
+            // Holding on the same frame as a hard drop would grab the piece
+            // that was just spawned before the player has seen it. Hard drop
+            // wins that tie.
+            if hold_pressed && !hard_drop_pressed {
                 self.game.hold_piece();
             }
         } else {
@@ -299,20 +282,27 @@ impl App {
             if is_key_pressed(KeyCode::Z) {
                 self.pending = Some(PendingAction::RotateCCW);
             }
-            if is_key_pressed(KeyCode::Space) {
+            if hard_drop_pressed {
                 self.pending = Some(PendingAction::HardDrop);
             }
-            if is_key_pressed(KeyCode::C)
-                || is_key_pressed(KeyCode::LeftShift)
-                || is_key_pressed(KeyCode::RightShift)
-            {
+            if hold_pressed && !hard_drop_pressed {
                 self.pending = Some(PendingAction::Hold);
             }
         }
 
-        let soft = is_key_down(KeyCode::Down);
+        // A hard drop or hold can block out immediately; consume the GameOver
+        // event and stop before DAS/tick can act on a dead board.
+        if self.game.state == GameState::GameOver {
+            self.consume_events();
+            return;
+        }
 
-        self.update_das(dt, clearing);
+        let soft = is_key_down(KeyCode::Down);
+        // A hard drop in this frame may have started a clear; use the
+        // post-action state so a direction pressed this frame is buffered for
+        // the next piece rather than silently dropped on the departed one.
+        let das_clearing = self.game.state == GameState::Clearing;
+        self.update_das(dt, das_clearing);
 
         self.game.tick(dt, soft);
 
@@ -342,71 +332,31 @@ impl App {
     }
 
     fn update_das(&mut self, dt: f32, clearing: bool) {
-        let left = is_key_down(KeyCode::Left);
-        let right = is_key_down(KeyCode::Right);
+        let out = self.das.update(
+            DasInput {
+                left_down: is_key_down(KeyCode::Left),
+                right_down: is_key_down(KeyCode::Right),
+                left_pressed: is_key_pressed(KeyCode::Left),
+                right_pressed: is_key_pressed(KeyCode::Right),
+            },
+            dt,
+        );
 
-        if is_key_pressed(KeyCode::Left) && !right {
-            self.das_arm(-1, clearing);
-        } else if is_key_pressed(KeyCode::Right) && !left {
-            self.das_arm(1, clearing);
+        if out.immediate_dir != 0 {
+            self.apply_das_step(out.immediate_dir, clearing);
         }
-
-        if self.das.direction != 0 {
-            let held = if self.das.direction == -1 { left } else { right };
-            if !held {
-                // If the opposite direction is still held, re-arm for it
-                // immediately instead of going dead until a fresh press
-                // (e.g. Right was pressed while Left was held, then Left
-                // was released).
-                let other = if self.das.direction == -1 { right } else { left };
-                if other {
-                    self.das_arm(-self.das.direction, clearing);
-                } else {
-                    self.das.reset();
-                    return;
-                }
-            }
-        } else if left != right {
-            // Fallback: exactly one direction is held but DAS is not armed
-            // (e.g. both keys were pressed on the same frame). Arm the held
-            // one so it is not ignored until a physical re-press.
-            self.das_arm(if left { -1 } else { 1 }, clearing);
-        }
-
-        if self.das.direction != 0 {
-            self.das.timer += dt;
-            if !self.das.repeating {
-                if self.das.timer >= DAS {
-                    self.das.repeating = true;
-                    self.das.arr_accum = 0.0;
-                    if !clearing {
-                        self.das_move();
-                    }
-                }
-            } else {
-                self.das.arr_accum += dt;
-                let mut guard = 0;
-                while self.das.arr_accum >= ARR && guard < 10 {
-                    self.das.arr_accum -= ARR;
-                    guard += 1;
-                    if !clearing {
-                        self.das_move();
-                    }
-                }
+        if !clearing {
+            for _ in 0..out.repeats {
+                self.apply_move(out.repeat_dir);
             }
         }
     }
 
-    /// Arm DAS for `dir`: immediate step, then charge toward auto-repeat.
-    fn das_arm(&mut self, dir: i32, clearing: bool) {
-        self.das.direction = dir;
-        self.das.timer = 0.0;
-        self.das.repeating = false;
-        self.das.arr_accum = 0.0;
+    /// Apply one horizontal step. During a clear there is no live piece, so a
+    /// press/switch is buffered only if a discrete action has not already been
+    /// queued (a release re-arming DAS must not clobber a hard drop).
+    fn apply_das_step(&mut self, dir: i32, clearing: bool) {
         if clearing {
-            // Buffer the move only if no action is already queued: a key
-            // release re-arming DAS must not clobber a deliberately buffered
-            // discrete action (e.g. a hard drop) during the clear window.
             if self.pending.is_none() {
                 self.pending = Some(if dir == -1 {
                     PendingAction::MoveLeft
@@ -414,15 +364,13 @@ impl App {
                     PendingAction::MoveRight
                 });
             }
-        } else if dir == -1 {
-            self.game.move_left();
         } else {
-            self.game.move_right();
+            self.apply_move(dir);
         }
     }
 
-    fn das_move(&mut self) {
-        if self.das.direction == -1 {
+    fn apply_move(&mut self, dir: i32) {
+        if dir == -1 {
             self.game.move_left();
         } else {
             self.game.move_right();
@@ -453,10 +401,11 @@ impl App {
                     self.hard_drop_frame = true;
                     cues.push(Sfx::HardDrop);
                     self.fx.add_shake(3.0 + (distance as f32).min(12.0) * 0.7);
-                    let color = render::piece_color(piece.kind);
+                    let color = piece_color(piece.kind);
                     for &(cx, cy) in piece.kind.cells(piece.rot).iter() {
                         let (x, y) = render::cell_center(&self.layout, piece.x + cx, piece.y + cy);
-                        self.fx.burst(x, y + self.layout.cell * 0.4, color, 3, 130.0);
+                        self.fx
+                            .burst(x, y + self.layout.cell * 0.4, color, 3, 130.0);
                     }
                 }
                 GameEvent::Lock { piece } => {
@@ -465,7 +414,7 @@ impl App {
                     if !self.hard_drop_frame {
                         cues.push(Sfx::Lock);
                     }
-                    let color = render::piece_color(piece.kind);
+                    let color = piece_color(piece.kind);
                     for &(cx, cy) in piece.kind.cells(piece.rot).iter() {
                         let (x, y) = render::cell_center(&self.layout, piece.x + cx, piece.y + cy);
                         self.fx.sparks(x, y, color, 2);
@@ -624,9 +573,20 @@ impl App {
 
     fn draw(&self) {
         match self.screen {
-            Screen::Title => render::draw_title(get_time() as f32, self.high_score, &self.tex),
+            Screen::Title => render::draw_title(
+                get_time() as f32,
+                self.high_score,
+                &self.tex,
+                &self.title_art,
+            ),
             Screen::Playing => {
-                render::draw_game(&self.game, &self.fx, &self.layout, get_time() as f32, &self.tex);
+                render::draw_game(
+                    &self.game,
+                    &self.fx,
+                    &self.layout,
+                    get_time() as f32,
+                    &self.tex,
+                );
                 if self.game.state == GameState::Paused {
                     // Smoothstep fade-in, matching the game-over overlay.
                     let t = (self.pause_t / 0.15).clamp(0.0, 1.0);
@@ -634,7 +594,13 @@ impl App {
                 }
             }
             Screen::GameOver => {
-                render::draw_game(&self.game, &self.fx, &self.layout, get_time() as f32, &self.tex);
+                render::draw_game(
+                    &self.game,
+                    &self.fx,
+                    &self.layout,
+                    get_time() as f32,
+                    &self.tex,
+                );
                 // Smoothstep fade-in so the overlay doesn't pop in harshly.
                 let t = (self.gameover_t / GAMEOVER_REVEAL_TIME).clamp(0.0, 1.0);
                 let reveal = t * t * (3.0 - 2.0 * t);

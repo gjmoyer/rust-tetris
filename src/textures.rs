@@ -11,12 +11,13 @@
 // and uploaded as RGBA8 textures with linear filtering, so they scale cleanly
 // to any cell size.
 
-use std::collections::HashMap;
 use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 
 use macroquad::prelude::*;
 
 use crate::pieces::PieceType;
+use crate::theme::PIECE_COLORS;
 
 /// Gem block texture size (texels). Scaled to the cell size at draw time.
 pub const GEM: u16 = 64;
@@ -54,9 +55,15 @@ fn over(buf: &mut [u8], i: usize, r: f32, g: f32, b: f32, a: f32) {
     if oa <= 0.0 {
         return;
     }
-    buf[i] = ((r * a + dr * da * (1.0 - a)) / oa * 255.0).round().min(255.0) as u8;
-    buf[i + 1] = ((g * a + dg * da * (1.0 - a)) / oa * 255.0).round().min(255.0) as u8;
-    buf[i + 2] = ((b * a + db * (1.0 - a)) / oa * 255.0).round().min(255.0) as u8;
+    buf[i] = ((r * a + dr * da * (1.0 - a)) / oa * 255.0)
+        .round()
+        .min(255.0) as u8;
+    buf[i + 1] = ((g * a + dg * da * (1.0 - a)) / oa * 255.0)
+        .round()
+        .min(255.0) as u8;
+    buf[i + 2] = ((b * a + db * da * (1.0 - a)) / oa * 255.0)
+        .round()
+        .min(255.0) as u8;
     buf[i + 3] = (oa * 255.0).round().min(255.0) as u8;
 }
 
@@ -270,15 +277,38 @@ fn pack_color(c: Color) -> u32 {
     (q(c.a) << 24) | (q(c.b) << 16) | (q(c.g) << 8) | q(c.r)
 }
 
+type PanelKey = (u32, u32, u32, u32, u32, u32);
+
+fn key_bytes(key: &PanelKey) -> usize {
+    key.0 as usize * key.1 as usize * 4
+}
+
+#[derive(Default)]
+struct PanelCacheInner {
+    map: HashMap<PanelKey, Texture2D>,
+    /// Keys in least-recently-used order, oldest first.
+    order: VecDeque<PanelKey>,
+    bytes: usize,
+}
+
 /// Cache of generated panel/badge textures keyed by their exact parameters.
+///
 /// Panels are stable during play, so this is a hit after the first frame.
+/// Window resizing produces a new key per size, and the full-size field panel
+/// is large, so the cache is bounded by both entry count and an approximate
+/// VRAM budget; otherwise a long resize drag could retain a full-size panel
+/// for every intermediate window size.
 #[derive(Default)]
 pub struct PanelCache {
-    map: RefCell<HashMap<(u32, u32, u32, u32, u32, u32), Texture2D>>,
+    inner: RefCell<PanelCacheInner>,
 }
 
 impl PanelCache {
-    const MAX_ENTRIES: usize = 256;
+    const MAX_ENTRIES: usize = 128;
+    /// Soft budget for generated panel textures (~64 MiB). A single texture
+    /// larger than this is still cached; the budget only controls retention
+    /// of older entries.
+    const MAX_BYTES: usize = 64 * 1024 * 1024;
 
     pub fn get(&self, w: u32, h: u32, r: f32, fill: Color, border: Color, bw: f32) -> Texture2D {
         // Round the radius/border to reduce cache churn from sub-pixel drift.
@@ -290,16 +320,38 @@ impl PanelCache {
             pack_color(border),
             (bw * 16.0).round() as u32,
         );
-        if let Some(t) = self.map.borrow().get(&key) {
-            return t.clone();
+        if let Some(t) = self.touch(key) {
+            return t;
         }
         let tex = rounded_rect_texture(w, h, r, fill, border, bw);
-        let mut map = self.map.borrow_mut();
-        if map.len() >= Self::MAX_ENTRIES {
-            map.clear();
+        let mut inner = self.inner.borrow_mut();
+        let new_bytes = key_bytes(&key);
+        while (inner.map.len() >= Self::MAX_ENTRIES
+            || inner.bytes.saturating_add(new_bytes) > Self::MAX_BYTES)
+            && !inner.order.is_empty()
+        {
+            let Some(oldest) = inner.order.pop_front() else {
+                break;
+            };
+            if let Some(old) = inner.map.remove(&oldest) {
+                inner.bytes = inner.bytes.saturating_sub(key_bytes(&oldest));
+                drop(old);
+            }
         }
-        map.insert(key, tex.clone());
+        inner.bytes = inner.bytes.saturating_add(new_bytes);
+        inner.order.push_back(key);
+        inner.map.insert(key, tex.clone());
         tex
+    }
+
+    fn touch(&self, key: PanelKey) -> Option<Texture2D> {
+        let mut inner = self.inner.borrow_mut();
+        let tex = inner.map.get(&key)?.clone();
+        if let Some(pos) = inner.order.iter().position(|k| *k == key) {
+            inner.order.remove(pos);
+        }
+        inner.order.push_back(key);
+        Some(tex)
     }
 }
 
@@ -315,7 +367,6 @@ pub struct Textures {
 
 impl Textures {
     pub fn generate() -> Self {
-        use crate::render::PIECE_COLORS;
         let gems: Vec<Texture2D> = PIECE_COLORS.iter().map(|c| make_gem(*c)).collect();
         let glows: Vec<Texture2D> = PIECE_COLORS.iter().map(|c| make_glow(*c)).collect();
         let ghosts: Vec<Texture2D> = PIECE_COLORS.iter().map(|c| make_ghost(*c)).collect();
@@ -336,6 +387,28 @@ impl Textures {
 
     /// Convenience: a cached rounded-rect panel texture.
     pub fn panel(&self, w: f32, h: f32, r: f32, fill: Color, border: Color, bw: f32) -> Texture2D {
-        self.panels.get(w.round() as u32, h.round() as u32, r, fill, border, bw)
+        self.panels
+            .get(w.round() as u32, h.round() as u32, r, fill, border, bw)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn over_composites_straight_alpha_in_every_channel() {
+        // Half-alpha blue, then half-alpha red over it. This specifically
+        // exercises the destination alpha term in the blue channel: the
+        // historical typo made blue blend like the destination was opaque.
+        let mut buf = [0u8; 4];
+        over(&mut buf, 0, 0.0, 0.0, 1.0, 0.5);
+        assert_eq!(&buf[..3], &[0, 0, 255]);
+        assert_eq!(buf[3], 128);
+
+        over(&mut buf, 0, 1.0, 0.0, 0.0, 0.5);
+        // out_a = .5 + .5*.5 = .75; r = .5/.75, b = .5*.5*.5/.75.
+        assert_eq!(&buf[..3], &[170, 0, 85]);
+        assert!((190..=192).contains(&buf[3]), "alpha was {}", buf[3]);
     }
 }

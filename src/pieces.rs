@@ -113,6 +113,7 @@ impl PieceType {
 
 const NO_KICK: [(i32, i32); 5] = [(0, 0), (0, 0), (0, 0), (0, 0), (0, 0)];
 
+#[rustfmt::skip]
 const KICKS_JLSTZ: [[[(i32, i32); 5]; 4]; 4] = [
     // from = 0 (spawn)
     [
@@ -144,6 +145,7 @@ const KICKS_JLSTZ: [[[(i32, i32); 5]; 4]; 4] = [
     ],
 ];
 
+#[rustfmt::skip]
 const KICKS_I: [[[(i32, i32); 5]; 4]; 4] = [
     // from = 0 (spawn)
     [

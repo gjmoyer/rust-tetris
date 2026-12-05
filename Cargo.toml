@@ -2,6 +2,7 @@
 name = "rust-tetris"
 version = "1.0.0"
 edition = "2021"
+rust-version = "1.78"
 description = "A polished, commercial-grade Tetris game with neon graphics and procedural audio"
 authors = ["Greg"]
 license = "MIT"

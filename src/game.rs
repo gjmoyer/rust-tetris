@@ -44,8 +44,13 @@ pub enum GameState {
 pub enum GameEvent {
     Move,
     Rotate,
-    HardDrop { distance: i32, piece: Piece },
-    Lock { piece: Piece },
+    HardDrop {
+        distance: i32,
+        piece: Piece,
+    },
+    Lock {
+        piece: Piece,
+    },
     Hold,
     LineClear {
         count: u32,
@@ -209,7 +214,7 @@ impl Game {
         for &(cx, cy) in p.kind.cells(p.rot).iter() {
             let bx = p.x + cx;
             let by = p.y + cy;
-            if bx < 0 || bx >= BOARD_W || by >= BOARD_H as i32 {
+            if !(0..BOARD_W).contains(&bx) || by >= BOARD_H as i32 {
                 return true;
             }
             if by < 0 {
@@ -223,7 +228,7 @@ impl Game {
     }
 
     pub fn board_cell(&self, x: i32, y: i32) -> u8 {
-        if x < 0 || x >= BOARD_W || y < 0 || y >= BOARD_H as i32 {
+        if !(0..BOARD_W).contains(&x) || !(0..BOARD_H as i32).contains(&y) {
             return 0;
         }
         self.board[(y as usize) * (BOARD_W as usize) + x as usize]
@@ -231,10 +236,7 @@ impl Game {
 
     fn is_grounded(&self) -> bool {
         if let Some(p) = self.current {
-            self.collides(Piece {
-                y: p.y + 1,
-                ..p
-            })
+            self.collides(Piece { y: p.y + 1, ..p })
         } else {
             false
         }
@@ -297,10 +299,7 @@ impl Game {
             Some(p) => p,
             None => return false,
         };
-        let np = Piece {
-            y: p.y + 1,
-            ..p
-        };
+        let np = Piece { y: p.y + 1, ..p };
         if self.collides(np) {
             return false;
         }
@@ -361,14 +360,8 @@ impl Game {
         };
         let mut np = p;
         let mut dist = 0;
-        while !self.collides(Piece {
-            y: np.y + 1,
-            ..np
-        }) {
-            np = Piece {
-                y: np.y + 1,
-                ..np
-            };
+        while !self.collides(Piece { y: np.y + 1, ..np }) {
+            np = Piece { y: np.y + 1, ..np };
             dist += 1;
         }
         self.current = Some(np);
@@ -378,8 +371,10 @@ impl Game {
         // T-spin. The 3-corner test in detect_tspin still gates the award, so
         // a mid-air rotate onto flat ground scores nothing. Gravity (not a
         // player action) does clear the flag in gravity_step.
-        self.events
-            .push(GameEvent::HardDrop { distance: dist, piece: np });
+        self.events.push(GameEvent::HardDrop {
+            distance: dist,
+            piece: np,
+        });
         self.lock_piece();
     }
 
@@ -414,7 +409,7 @@ impl Game {
     }
 
     fn cell_filled(&self, x: i32, y: i32) -> bool {
-        if x < 0 || x >= BOARD_W || y >= BOARD_H as i32 {
+        if !(0..BOARD_W).contains(&x) || y >= BOARD_H as i32 {
             return true; // walls and floor count as filled for T-spin
         }
         if y < 0 {
@@ -429,8 +424,16 @@ impl Game {
         }
         let cx = p.x + 1;
         let cy = p.y + 1;
-        let corners = [(cx - 1, cy - 1), (cx + 1, cy - 1), (cx - 1, cy + 1), (cx + 1, cy + 1)];
-        let filled = corners.iter().filter(|&&(x, y)| self.cell_filled(x, y)).count();
+        let corners = [
+            (cx - 1, cy - 1),
+            (cx + 1, cy - 1),
+            (cx - 1, cy + 1),
+            (cx + 1, cy + 1),
+        ];
+        let filled = corners
+            .iter()
+            .filter(|&&(x, y)| self.cell_filled(x, y))
+            .count();
         if filled < 3 {
             return TSpinKind::None;
         }
@@ -441,7 +444,10 @@ impl Game {
             2 => [(cx - 1, cy + 1), (cx + 1, cy + 1)], // nub down
             _ => [(cx - 1, cy - 1), (cx - 1, cy + 1)], // nub left
         };
-        let front_filled = front.iter().filter(|&&(x, y)| self.cell_filled(x, y)).count();
+        let front_filled = front
+            .iter()
+            .filter(|&&(x, y)| self.cell_filled(x, y))
+            .count();
         if front_filled == 2 {
             TSpinKind::Full
         } else if front_filled == 1 && self.last_kick_index == 4 {
@@ -496,7 +502,10 @@ impl Game {
         self.current = None;
         self.events.push(GameEvent::Lock { piece: p });
 
-        // Lock out: piece came to rest entirely above the visible field.
+        // Lock out: the piece came to rest entirely above the visible field.
+        // This is an immediate loss condition, so it is checked before line
+        // scanning: rows completed entirely inside the vanish zone do not
+        // rescue the game.
         let all_hidden = p
             .kind
             .cells(p.rot)
@@ -521,7 +530,10 @@ impl Game {
             if tspin != TSpinKind::None {
                 let points = Self::line_score(0, tspin) * self.level as u64;
                 self.score += points;
-                self.events.push(GameEvent::TSpinNoClear { kind: tspin, points });
+                self.events.push(GameEvent::TSpinNoClear {
+                    kind: tspin,
+                    points,
+                });
             }
             self.combo = -1;
             self.spawn_next();
@@ -669,14 +681,8 @@ impl Game {
     pub fn ghost(&self) -> Option<Piece> {
         let p = self.current?;
         let mut gp = p;
-        while !self.collides(Piece {
-            y: gp.y + 1,
-            ..gp
-        }) {
-            gp = Piece {
-                y: gp.y + 1,
-                ..gp
-            };
+        while !self.collides(Piece { y: gp.y + 1, ..gp }) {
+            gp = Piece { y: gp.y + 1, ..gp };
         }
         Some(gp)
     }
@@ -694,7 +700,7 @@ pub fn gravity_interval(level: u32) -> f32 {
 }
 
 /// Remove the given rows from the board, shifting everything above them down.
-pub fn remove_rows(board: &mut Vec<u8>, rows: &[usize]) {
+fn remove_rows(board: &mut Vec<u8>, rows: &[usize]) {
     let w = BOARD_W as usize;
     let mut kept: Vec<u8> = Vec::with_capacity(board.len());
     for row in 0..BOARD_H {
@@ -758,7 +764,7 @@ mod tests {
             g.level = 1;
             put(&mut g, 5, 10);
             for r in (BOARD_H - count as usize)..BOARD_H {
-                for c in 1..BOARD_W as i32 {
+                for c in 1..BOARD_W {
                     put(&mut g, c, r as i32);
                 }
             }
@@ -1008,6 +1014,7 @@ mod tests {
         assert!(g.rotate_cw()); // rot0 -> rot1 via kick (0,0), lifting off the grounded rest
         assert!(g.last_action_rotation);
         g.hard_drop(); // falls 2 rows into the pocket and locks
+
         // The T's cells (rot1 at (4,17)) are merged into the board; T is
         // color index 2, so board value 3.
         assert_eq!(g.board_cell(5, 17), 3);
@@ -1065,7 +1072,7 @@ mod tests {
         let mut g = empty_game();
         g.level = 1;
         put(&mut g, 5, 10); // stray block: no perfect-clear bonus
-        for c in 1..BOARD_W as i32 {
+        for c in 1..BOARD_W {
             put(&mut g, c, 21);
         }
         g.current = Some(Piece {
@@ -1295,6 +1302,255 @@ mod tests {
     }
 
     #[test]
+    fn hold_block_out_ends_game() {
+        // A full row 2 blocks the held T's spawn. Swapping it in must be a
+        // block-out, not a silently discarded piece.
+        let mut g = empty_game();
+        for c in 0..BOARD_W {
+            put(&mut g, c, 2);
+        }
+        g.current = Some(Piece {
+            kind: PieceType::O,
+            rot: 0,
+            x: 4,
+            y: 10,
+        });
+        g.hold = Some(PieceType::T);
+        g.hold_piece();
+        assert_eq!(g.state, GameState::GameOver);
+        assert!(g.events.iter().any(|e| matches!(e, GameEvent::GameOver)));
+    }
+
+    #[test]
+    fn perfect_clear_tetris_scores_base_plus_bonus() {
+        // Four rows filled except column 0; a vertical I into column 0 clears
+        // all four and leaves an empty board: 800 base + 2000 perfect-clear
+        // bonus at level 1.
+        let mut g = empty_game();
+        g.level = 1;
+        for r in 18..22 {
+            for c in 1..BOARD_W {
+                put(&mut g, c, r);
+            }
+        }
+        g.current = Some(Piece {
+            kind: PieceType::I,
+            rot: 1,
+            x: -2,
+            y: 18,
+        });
+        g.hard_drop();
+        assert_eq!(g.score, 2800);
+        match g.events.last() {
+            Some(GameEvent::LineClear {
+                count,
+                perfect,
+                points,
+                ..
+            }) => {
+                assert_eq!(*count, 4);
+                assert!(*perfect);
+                assert_eq!(*points, 2800);
+            }
+            e => panic!("expected perfect LineClear, got {:?}", e),
+        }
+    }
+
+    #[test]
+    fn level_multiplier_applies_to_clears() {
+        // A single at level 2 is 100 * 2. The I's other three cells leave the
+        // upper rows non-empty, so this is not a perfect clear.
+        let mut g = empty_game();
+        g.level = 2;
+        for c in 1..BOARD_W {
+            put(&mut g, c, BOARD_H as i32 - 1);
+        }
+        g.current = Some(Piece {
+            kind: PieceType::I,
+            rot: 1,
+            x: -2,
+            y: 18,
+        });
+        g.hard_drop();
+        assert_eq!(g.score, 200);
+        match g.events.last() {
+            Some(GameEvent::LineClear { count, points, .. }) => {
+                assert_eq!(*count, 1);
+                assert_eq!(*points, 200);
+            }
+            e => panic!("expected single LineClear, got {:?}", e),
+        }
+    }
+
+    #[test]
+    fn lock_out_ends_game() {
+        // The O lies entirely in the two hidden rows above the visible field.
+        // Guideline lock-out is an immediate loss, even though row 2 is full
+        // (i.e. the piece is not blocking a spawn path by accident).
+        let mut g = empty_game();
+        for c in 0..BOARD_W {
+            put(&mut g, c, 2);
+        }
+        g.current = Some(Piece {
+            kind: PieceType::O,
+            rot: 0,
+            x: 4,
+            y: -1,
+        });
+        g.lock_piece();
+        assert_eq!(g.state, GameState::GameOver);
+        assert!(matches!(g.events.last(), Some(GameEvent::GameOver)));
+    }
+
+    #[test]
+    fn back_to_back_breaks_on_normal_clear() {
+        // Establish B2B with a Tetris, then clear a normal single. The single
+        // must score its base value only and clear the B2B flag.
+        let mut g = empty_game();
+        g.level = 1;
+        // A stray block high up keeps both clears from being perfect clears,
+        // so the score assertions isolate the B2B rule.
+        put(&mut g, 5, 10);
+        for r in 18..22 {
+            for c in 1..BOARD_W {
+                put(&mut g, c, r);
+            }
+        }
+        g.current = Some(Piece {
+            kind: PieceType::I,
+            rot: 1,
+            x: -2,
+            y: 18,
+        });
+        g.hard_drop();
+        assert_eq!(g.score, 800);
+        assert!(g.b2b_active);
+        g.finish_clear();
+        // Isolate the B2B behavior from the consecutive-clear combo bonus.
+        g.combo = -1;
+
+        for c in 1..BOARD_W {
+            put(&mut g, c, BOARD_H as i32 - 1);
+        }
+        g.current = Some(Piece {
+            kind: PieceType::I,
+            rot: 1,
+            x: -2,
+            y: 18,
+        });
+        g.hard_drop();
+        assert_eq!(g.score, 900);
+        assert!(!g.b2b_active);
+        match g.events.last() {
+            Some(GameEvent::LineClear {
+                count, b2b, points, ..
+            }) => {
+                assert_eq!(*count, 1);
+                assert!(!*b2b);
+                assert_eq!(*points, 100);
+            }
+            e => panic!("expected single LineClear, got {:?}", e),
+        }
+    }
+
+    #[test]
+    fn random_play_keeps_state_consistent() {
+        // Deterministic xorshift-driven play. This is not a correctness oracle
+        // for scoring; it checks the invariants every action must preserve so
+        // board corruption, out-of-bounds pieces, or queue drift are caught.
+        let mut s: u64 = 0xDEAD_BEEF_CAFE_F00D;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let mut g = Game::new(1);
+        for step in 0..200_000u32 {
+            if g.state == GameState::GameOver {
+                g = Game::new(next());
+                continue;
+            }
+            match next() % 11 {
+                0 => {
+                    g.move_left();
+                }
+                1 => {
+                    g.move_right();
+                }
+                2 => {
+                    g.rotate_cw();
+                }
+                3 => {
+                    g.rotate_ccw();
+                }
+                4 => {
+                    g.hard_drop();
+                }
+                5 => {
+                    g.hold_piece();
+                }
+                6 => {
+                    g.pause();
+                    g.resume();
+                }
+                7 => {
+                    g.tick(0.016, true);
+                }
+                8 => {
+                    g.tick(0.05, false);
+                }
+                9 => {
+                    g.tick(0.3, false);
+                }
+                _ => {
+                    g.hold_piece();
+                    g.rotate_cw();
+                    g.try_move(0, 1);
+                }
+            }
+
+            assert_eq!(g.board.len(), (BOARD_W as usize) * BOARD_H);
+            for (i, &v) in g.board.iter().enumerate() {
+                assert!(v <= 7, "bad cell {} at index {} step {}", v, i, step);
+            }
+            if let Some(p) = g.current {
+                for &(cx, cy) in p.kind.cells(p.rot).iter() {
+                    let x = p.x + cx;
+                    let y = p.y + cy;
+                    assert!(
+                        (0..BOARD_W).contains(&x),
+                        "x out of bounds at step {}",
+                        step
+                    );
+                    assert!(y < BOARD_H as i32, "y out of bounds at step {}", step);
+                }
+                if g.state == GameState::Playing {
+                    assert!(!g.collides(p), "live piece collides at step {}", step);
+                }
+            }
+            if g.state == GameState::Playing {
+                assert!(
+                    g.current.is_some(),
+                    "playing without a piece at step {}",
+                    step
+                );
+            }
+            if !g.clearing_rows.is_empty() {
+                assert!(
+                    matches!(g.state, GameState::Clearing | GameState::Paused),
+                    "rows marked without a clear at step {}",
+                    step
+                );
+            }
+            assert_eq!(g.queue.len(), PREVIEW_COUNT, "queue drift at step {}", step);
+
+            // Keep the event buffer from growing across the whole run.
+            g.events.clear();
+        }
+    }
+
+    #[test]
     fn back_to_back_and_combo_stacking() {
         let mut g = empty_game();
         g.level = 1;
@@ -1332,9 +1588,7 @@ mod tests {
                     Some(GameEvent::LineClear { b2b, .. }) => assert!(b2b),
                     _ => panic!("expected LineClear event"),
                 }
-                assert!(events
-                    .iter()
-                    .any(|e| matches!(e, GameEvent::Combo(1))));
+                assert!(events.iter().any(|e| matches!(e, GameEvent::Combo(1))));
             }
         }
     }

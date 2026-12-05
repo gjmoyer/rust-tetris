@@ -40,13 +40,15 @@ pub struct Fx {
 const MAX_PARTICLES: usize = 1200;
 
 impl Fx {
-    pub fn new() -> Self {
+    /// `seed` should be the game seed: the salt keeps the effect stream
+    /// independent of the piece bag while still varying bursts per run.
+    pub fn new(seed: u64) -> Self {
         Fx {
             particles: Vec::with_capacity(512),
             popups: Vec::new(),
             shake: 0.0,
             flash: 0.0,
-            rng: Rng::new(0x243F6A8885A308D3),
+            rng: Rng::new(seed ^ 0x243F6A8885A308D3),
         }
     }
 

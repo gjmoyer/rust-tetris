@@ -81,7 +81,7 @@ mod tests {
         let mut r = Rng::new(7);
         for _ in 0..1000 {
             let v = r.next_f32();
-            assert!(v >= 0.0 && v < 1.0);
+            assert!((0.0..1.0).contains(&v));
         }
     }
 
